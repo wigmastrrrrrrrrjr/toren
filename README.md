@@ -1,7 +1,7 @@
 # Toren CLI
 
 Toren is a terminal coding agent. It runs in a full-screen TUI, keeps persistent
-sessions, has 20 built-in tools, and talks to Puter through a small local proxy.
+sessions, has 20 built-in tools
 The CLI is Python 3.10+ with no third-party packages. The proxy is a single
 Node.js script. Toren is built by the toren AI team.
 
