@@ -1,0 +1,3619 @@
+#!/usr/bin/env python3
+"""Toren CLI - a terminal coding agent.
+
+Features:
+- Full-screen Tessera TUI (alternate screen, diff renderer, mouse, pickers).
+- Grey block-"T" wordmark, amber accents, and a bottom-pinned composer.
+- Collapsible thinking dropdown with a shimmering header.
+- A 20-tool coding library (files, search, shell, git, HTTP, SQLite, planning)
+  with approval prompts and inline <|tool|> token calls.
+- Context tracking with automatic summarised compaction.
+- Persistent JSON sessions under ~/.config/toren/sessions, resumable with
+  --continue, --resume, or the /sessions, /resume, /new slash commands.
+- Local Puter proxy (OpenAI Responses API), auto-started when it is down.
+  Credentials come from the environment or ~/.config/puter/token, never from
+  this file.
+
+Standard library only (the optional local proxy uses Node.js 18+).
+"""
+
+from __future__ import annotations
+
+import argparse
+import atexit
+import difflib
+import fnmatch
+import glob as globlib
+import hashlib
+import http.client
+import itertools
+import json
+import os
+import queue
+import re
+import select
+import shutil
+import signal
+import socket
+import sqlite3
+import subprocess
+import sys
+import termios
+import threading
+import time
+import urllib.error
+import urllib.request
+from urllib.parse import quote, urlparse
+
+_HERE = os.path.dirname(os.path.realpath(__file__))
+if _HERE not in sys.path:
+    sys.path.insert(0, _HERE)
+
+# ---------------------------------------------------------------------------
+# Configuration and palette
+# ---------------------------------------------------------------------------
+
+DEFAULT_PROXY = os.environ.get("PUTER_PROXY_URL", "http://127.0.0.1:8788/v1")
+CONFIG_PATH = os.path.expanduser(
+    os.environ.get("TOREN_CONFIG") or "~/.config/toren/config.json"
+)
+SESSIONS_DIR = os.path.expanduser(
+    os.environ.get("TOREN_SESSIONS_DIR") or "~/.config/toren/sessions"
+)
+PROXY_LOG = os.environ.get("PUTER_PROXY_LOG", "/tmp/puter-proxy.log")
+LOCAL_HOSTS = {"127.0.0.1", "localhost", "::1"}
+
+BOLD = "\x1b[1m"
+DIM = "\x1b[2m"
+DIM_OFF = "\x1b[22m"
+RESET = "\x1b[0m"
+FG_DEFAULT = "\x1b[39m"
+RED = "\x1b[31m"
+GREEN = "\x1b[32m"
+GRAY = "\x1b[90m"
+
+# Amber accent palette
+ACCENT = "\x1b[38;5;220m"       # bright yellow, prompt and labels
+ACCENT_DIM = "\x1b[38;5;178m"   # amber, borders and secondary labels
+GOLD = "\x1b[38;5;136m"         # deep amber
+BORDER = ACCENT_DIM
+
+SHIMMER_COLORS = (229, 226, 220, 178)
+FADE_COLORS = (229, 226, 220, 214, 178, 136)
+
+# The composer occupies the bottom four rows: top border, input, bottom
+# border, status footer. A scroll region above it keeps transcript output
+# from ever overwriting the composer.
+PROMPT_ROWS = 4
+TERM = {"rows": 0, "cols": 0, "msg_rows": 0}
+
+LOGO_BITS = (
+    "111111111111111",
+    "111111111111111",
+    "......111......",
+    "......111......",
+    "......111......",
+    "......111......",
+    "......111......",
+)
+
+TOOLS = [
+    {
+        "type": "function",
+        "name": "shell",
+        "description": "Run a shell command with bash -lc in the working directory; returns stdout, stderr and the exit code.",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "command": {"type": "string", "description": "Command to run with bash -lc."},
+                "cwd": {"type": "string", "description": "Optional working directory."},
+                "timeout": {"type": "integer", "description": "Optional timeout in seconds (default 180, max 600)."},
+            },
+            "required": ["command"],
+        },
+    },
+    {
+        "type": "function",
+        "name": "read_file",
+        "description": "Read a text file. Use start_line/end_line for a numbered slice; output is clipped to max_bytes.",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "path": {"type": "string"},
+                "start_line": {"type": "integer", "description": "Optional 1-based first line."},
+                "end_line": {"type": "integer", "description": "Optional inclusive last line."},
+                "max_bytes": {"type": "integer", "description": "Optional byte cap (default 40000, max 200000)."},
+            },
+            "required": ["path"],
+        },
+    },
+    {
+        "type": "function",
+        "name": "write_file",
+        "description": "Create or overwrite a file, creating parent directories. Set append=true to append instead.",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "path": {"type": "string"},
+                "content": {"type": "string"},
+                "append": {"type": "boolean"},
+            },
+            "required": ["path", "content"],
+        },
+    },
+    {
+        "type": "function",
+        "name": "edit_file",
+        "description": "Replace an exact string in a text file. old_string must match exactly once unless replace_all=true.",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "path": {"type": "string"},
+                "old_string": {"type": "string"},
+                "new_string": {"type": "string"},
+                "replace_all": {"type": "boolean"},
+            },
+            "required": ["path", "old_string", "new_string"],
+        },
+    },
+    {
+        "type": "function",
+        "name": "multi_edit",
+        "description": "Apply several exact string replacements to one file atomically.",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "path": {"type": "string"},
+                "edits": {
+                    "type": "array",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "old_string": {"type": "string"},
+                            "new_string": {"type": "string"},
+                            "replace_all": {"type": "boolean"},
+                        },
+                        "required": ["old_string", "new_string"],
+                    },
+                },
+            },
+            "required": ["path", "edits"],
+        },
+    },
+    {
+        "type": "function",
+        "name": "delete_path",
+        "description": "Delete a file, symlink or directory. Non-empty directories need recursive=true.",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "path": {"type": "string"},
+                "recursive": {"type": "boolean"},
+            },
+            "required": ["path"],
+        },
+    },
+    {
+        "type": "function",
+        "name": "move_path",
+        "description": "Move or rename a file or directory, creating destination parent directories.",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "source": {"type": "string"},
+                "destination": {"type": "string"},
+                "overwrite": {"type": "boolean"},
+            },
+            "required": ["source", "destination"],
+        },
+    },
+    {
+        "type": "function",
+        "name": "make_dir",
+        "description": "Create a directory and any missing parent directories.",
+        "parameters": {
+            "type": "object",
+            "properties": {"path": {"type": "string"}},
+            "required": ["path"],
+        },
+    },
+    {
+        "type": "function",
+        "name": "list_dir",
+        "description": "List directory entries. Directories end with '/'. Set all=true for hidden entries, verbose=true for sizes and dates.",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "path": {"type": "string"},
+                "all": {"type": "boolean"},
+                "verbose": {"type": "boolean"},
+            },
+        },
+    },
+    {
+        "type": "function",
+        "name": "tree",
+        "description": "Show a recursive directory tree, skipping heavy folders like .git and node_modules by default.",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "path": {"type": "string"},
+                "max_depth": {"type": "integer", "description": "Default 3, max 8."},
+                "max_entries": {"type": "integer", "description": "Default 200, max 1000."},
+                "include_hidden": {"type": "boolean"},
+            },
+        },
+    },
+    {
+        "type": "function",
+        "name": "glob",
+        "description": "Find files matching a glob pattern such as '**/*.py' under a directory.",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "pattern": {"type": "string"},
+                "path": {"type": "string"},
+                "max_results": {"type": "integer", "description": "Default 200, max 5000."},
+            },
+            "required": ["pattern"],
+        },
+    },
+    {
+        "type": "function",
+        "name": "grep",
+        "description": "Search file contents with a Python regular expression; returns path:line: text. Supports a glob include filter.",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "pattern": {"type": "string"},
+                "path": {"type": "string", "description": "File or directory (default '.')."},
+                "include": {"type": "string", "description": "Optional glob filter e.g. '*.py' or '*.py,*.md'."},
+                "ignore_case": {"type": "boolean"},
+                "max_results": {"type": "integer", "description": "Default 100, max 1000."},
+            },
+            "required": ["pattern"],
+        },
+    },
+    {
+        "type": "function",
+        "name": "file_info",
+        "description": "Return metadata for a path: type, size, timestamps, permissions, line count and sha256.",
+        "parameters": {
+            "type": "object",
+            "properties": {"path": {"type": "string"}},
+            "required": ["path"],
+        },
+    },
+    {
+        "type": "function",
+        "name": "diff_files",
+        "description": "Compare two text files and return a unified diff.",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "path_a": {"type": "string"},
+                "path_b": {"type": "string"},
+                "context": {"type": "integer", "description": "Context lines (default 3)."},
+            },
+            "required": ["path_a", "path_b"],
+        },
+    },
+    {
+        "type": "function",
+        "name": "git_status",
+        "description": "Show git working tree status (short format with branch).",
+        "parameters": {
+            "type": "object",
+            "properties": {"path": {"type": "string", "description": "Optional directory inside the repository."}},
+        },
+    },
+    {
+        "type": "function",
+        "name": "git_diff",
+        "description": "Show git diff for unstaged or staged changes, optionally filtered by path or compared to a ref.",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "path": {"type": "string"},
+                "staged": {"type": "boolean"},
+                "ref": {"type": "string", "description": "Optional commit/branch to diff against."},
+            },
+        },
+    },
+    {
+        "type": "function",
+        "name": "git_log",
+        "description": "Show recent git commits with hash, date, author and subject.",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "limit": {"type": "integer", "description": "Default 10, max 100."},
+                "path": {"type": "string"},
+            },
+        },
+    },
+    {
+        "type": "function",
+        "name": "fetch_url",
+        "description": "Fetch an HTTP(S) URL and return status, content type and body text.",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "url": {"type": "string"},
+                "method": {"type": "string", "description": "HTTP method (default GET)."},
+                "headers": {"type": "object", "additionalProperties": {"type": "string"}},
+                "body": {"type": "string"},
+                "max_chars": {"type": "integer", "description": "Default 20000, max 200000."},
+                "timeout": {"type": "integer", "description": "Seconds (default 20, max 60)."},
+            },
+            "required": ["url"],
+        },
+    },
+    {
+        "type": "function",
+        "name": "todo_write",
+        "description": "Create or replace the task plan. Send the full list each time; status is pending, in_progress or completed.",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "todos": {
+                    "type": "array",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "content": {"type": "string"},
+                            "status": {
+                                "type": "string",
+                                "enum": ["pending", "in_progress", "completed"],
+                            },
+                        },
+                        "required": ["content", "status"],
+                    },
+                }
+            },
+            "required": ["todos"],
+        },
+    },
+    {
+        "type": "function",
+        "name": "sqlite_query",
+        "description": "Run a read-only SQL query against a SQLite database file and return rows.",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "path": {"type": "string"},
+                "query": {"type": "string"},
+                "max_rows": {"type": "integer", "description": "Default 100, max 1000."},
+            },
+            "required": ["path", "query"],
+        },
+    },
+]
+
+TOOL_LABELS = {
+    "shell": "shell",
+    "read_file": "read",
+    "write_file": "write",
+    "edit_file": "edit",
+    "multi_edit": "multi-edit",
+    "delete_path": "delete",
+    "move_path": "move",
+    "make_dir": "mkdir",
+    "list_dir": "list",
+    "tree": "tree",
+    "glob": "glob",
+    "grep": "grep",
+    "file_info": "info",
+    "diff_files": "diff",
+    "git_status": "git status",
+    "git_diff": "git diff",
+    "git_log": "git log",
+    "fetch_url": "fetch",
+    "todo_write": "plan",
+    "sqlite_query": "sqlite",
+}
+
+# Inline <|token|> short names / aliases -> canonical tool name.
+_RAW_TOOL_ALIASES = {
+    "shell": "shell", "bash": "shell", "sh": "shell", "run": "shell", "cmd": "shell",
+    "read": "read_file", "read_file": "read_file", "cat": "read_file", "open": "read_file",
+    "write": "write_file", "write_file": "write_file", "save": "write_file", "create": "write_file",
+    "edit": "edit_file", "edit_file": "edit_file", "replace": "edit_file", "str_replace": "edit_file",
+    "multi_edit": "multi_edit", "multi-edit": "multi_edit", "multiedit": "multi_edit", "patch": "multi_edit",
+    "delete": "delete_path", "delete_path": "delete_path", "rm": "delete_path", "remove": "delete_path",
+    "move": "move_path", "move_path": "move_path", "mv": "move_path", "rename": "move_path",
+    "mkdir": "make_dir", "make_dir": "make_dir",
+    "list": "list_dir", "list_dir": "list_dir", "ls": "list_dir",
+    "tree": "tree",
+    "glob": "glob", "find": "glob", "find_files": "glob",
+    "grep": "grep", "search": "grep", "rg": "grep",
+    "info": "file_info", "stat": "file_info", "file_info": "file_info",
+    "diff": "diff_files", "diff_files": "diff_files",
+    "git_status": "git_status", "status": "git_status",
+    "git_diff": "git_diff",
+    "git_log": "git_log",
+    "fetch": "fetch_url", "fetch_url": "fetch_url", "http": "fetch_url", "curl": "fetch_url", "web": "fetch_url",
+    "todo": "todo_write", "plan": "todo_write", "todo_write": "todo_write", "todos": "todo_write",
+    "sql": "sqlite_query", "sqlite": "sqlite_query", "sqlite_query": "sqlite_query", "query": "sqlite_query",
+}
+TOOL_ALIASES = {
+    key.replace("-", "_").replace(" ", "_"): value
+    for key, value in _RAW_TOOL_ALIASES.items()
+}
+
+
+def normalize_tool_token(name: str) -> str | None:
+    key = name.strip().lower().replace("-", "_").replace(" ", "_")
+    return TOOL_ALIASES.get(key)
+
+
+def canonical_tool(name: str) -> str:
+    return normalize_tool_token(str(name or "")) or str(name or "")
+
+
+def tool_label(name: str) -> str:
+    canonical = canonical_tool(name)
+    return TOOL_LABELS.get(canonical, canonical)
+
+
+def preparing_label(name: str) -> str:
+    return f"preparing {tool_label(name)}.."
+
+
+SYSTEM = """You are Toren CLI, a terminal coding agent powered by a Puter model.
+
+You operate in {cwd}. Tools: shell, read_file, write_file, edit_file, multi_edit,
+delete_path, move_path, make_dir, list_dir, tree, glob, grep, file_info, diff_files,
+git_status, git_diff, git_log, fetch_url, todo_write, sqlite_query.
+
+Use tools to inspect and change files instead of guessing. Prefer small, verifiable steps:
+search with glob/grep, read before editing, use edit_file/multi_edit for targeted changes,
+shell for builds and tests, and todo_write to track multi-step work. Do not claim you ran
+something unless you called a tool, and never invent file contents or command output. The
+CLI asks the user for approval before shell, write/edit, delete, move, mkdir and network actions,
+so never ask for confirmation in prose. Keep final answers short.
+
+Inline tool tokens: you may also call any tool by writing <|name|> followed by a JSON
+object of its arguments, optionally closed by <|/name|>, e.g.
+<|write|>{{"path": "hello.py", "content": "print('hi')\\n"}}<|/write|>
+Short names: write, read, edit, multi_edit, delete, move, mkdir, list, tree, glob, grep,
+info, diff, shell, git_status, git_diff, git_log, fetch, plan, sqlite. When you emit
+<|name|> the CLI immediately shows "preparing <name>.." and executes the tool once the
+arguments are complete. Prefer native tool calls when available; use inline tokens when
+native tool calling is unavailable or the user asks for them."""
+
+COMPACT_SYSTEM = """You compress a conversation between a user and a terminal coding agent.
+Write a handoff summary that lets the agent continue the work without the original messages.
+Be specific and factual; do not invent anything. Use these short markdown sections:
+
+## Goal
+## Instructions and constraints
+## Work done
+## Files
+## Current state
+## Next steps
+
+Keep exact file paths, commands, error messages and identifiers when they matter.
+Drop tool chatter with no lasting value. Keep it compact: roughly one short
+paragraph per section. Answer with the summary only."""
+
+CHARS_PER_TOKEN = 3.5
+DEFAULT_CONTEXT_LIMIT = 393216
+
+
+def new_session_state() -> dict:
+    return {"id": None, "title": "", "created": None}
+
+
+STATE: dict = {
+    "context": 100,
+    "tokens": 0,
+    "limit": DEFAULT_CONTEXT_LIMIT,
+    "compact_at": 0.75,
+    "keep_recent": 0.2,
+    "compactions": 0,
+    "compact_after": 0,
+    "show_thinking": True,
+    "model": "",
+    "auto_yes": False,
+    "cwd": os.getcwd(),
+    "session": new_session_state(),
+    "todos": [],
+}
+
+
+def load_config() -> dict:
+    try:
+        with open(CONFIG_PATH, encoding="utf-8") as f:
+            cfg = json.load(f)
+        return cfg if isinstance(cfg, dict) else {}
+    except Exception:
+        return {}
+
+
+# ---------------------------------------------------------------------------
+# Terminal layout helpers
+# ---------------------------------------------------------------------------
+
+
+def term_size() -> tuple[int, int]:
+    size = shutil.get_terminal_size((80, 24))
+    return max(PROMPT_ROWS + 2, size.lines), max(20, size.columns)
+
+
+def term_width() -> int:
+    return shutil.get_terminal_size((80, 24)).columns
+
+
+def clear_screen() -> None:
+    if sys.stdout.isatty():
+        sys.stdout.write("\x1b[r")
+    TERM["msg_rows"] = 0
+    sys.stdout.write("\x1b[2J\x1b[H")
+
+
+def reserve_composer() -> tuple[int, int]:
+    """Set the scroll region above the composer; return (msg_rows, cols)."""
+    rows, cols = term_size()
+    msg_rows = rows - PROMPT_ROWS
+    if sys.stdout.isatty() and (
+        TERM["msg_rows"] != msg_rows or TERM["cols"] != cols
+    ):
+        sys.stdout.write(f"\x1b[1;{msg_rows}r")
+        TERM.update(rows=rows, cols=cols, msg_rows=msg_rows)
+    return msg_rows, cols
+
+
+def restore_terminal() -> None:
+    """Erase the composer, park the cursor below the transcript, reset region."""
+    if not sys.stdout.isatty():
+        return
+    msg_rows = TERM.get("msg_rows") or 0
+    sys.stdout.write("\x1b[r")
+    if msg_rows:
+        for offset in range(1, PROMPT_ROWS + 1):
+            sys.stdout.write(f"\x1b[{msg_rows + offset};1H\x1b[2K")
+        sys.stdout.write(f"\x1b[{msg_rows};1H\n")
+    sys.stdout.flush()
+
+
+def centered(lines: list[str], color: str = DIM) -> None:
+    if not lines:
+        return
+    pad = max(0, (term_width() - max(len(line) for line in lines)) // 2)
+    for line in lines:
+        sys.stdout.write(f"{color}{' ' * pad}{line}{RESET}\n")
+
+
+def hint_line(text: str, color: str = DIM) -> None:
+    pad = max(0, (term_width() - len(text)) // 2)
+    sys.stdout.write(f"{color}{' ' * pad}{text}{RESET}\n")
+
+
+# ---------------------------------------------------------------------------
+# Sessions
+# ---------------------------------------------------------------------------
+
+
+def sessions_path() -> str:
+    try:
+        os.makedirs(SESSIONS_DIR, exist_ok=True)
+    except OSError:
+        pass
+    return SESSIONS_DIR
+
+
+def one_line(text: str) -> str:
+    return " ".join(str(text).split())
+
+
+def session_title(text: str, limit: int = 60) -> str:
+    title = one_line(text)
+    if len(title) > limit:
+        cut = title[: limit - 1]
+        if " " in cut:
+            cut = cut.rsplit(" ", 1)[0]
+        title = cut.rstrip(" ,.;:") + "\u2026"
+    return title
+
+
+def first_user_text(history: list[dict]) -> str:
+    for item in history:
+        if item.get("type") == "message" and (item.get("role") or "user") == "user":
+            text = message_text(item).strip()
+            if text:
+                return text
+    return ""
+
+
+def new_session_id() -> str:
+    return time.strftime("%Y%m%d-%H%M%S") + "-" + os.urandom(2).hex()
+
+
+def save_session(history: list[dict], notify=None) -> None:
+    if not history:
+        return
+    report = notify or result_line
+    sess = STATE["session"]
+    now = int(time.time())
+    if not sess.get("id"):
+        sess["id"] = new_session_id()
+        sess["created"] = now
+    if not sess.get("title"):
+        sess["title"] = session_title(first_user_text(history)) or "untitled"
+    sess["updated"] = now
+    data = {
+        "version": 1,
+        "id": sess["id"],
+        "title": sess["title"],
+        "created": sess.get("created") or now,
+        "updated": now,
+        "model": STATE["model"],
+        "cwd": STATE["cwd"],
+        "history": history,
+    }
+    path = os.path.join(sessions_path(), sess["id"] + ".json")
+    tmp = path + ".tmp"
+    try:
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(data, f, ensure_ascii=False)
+        os.replace(tmp, path)
+    except OSError as exc:
+        report(False, f"could not save session: {exc}")
+
+
+def read_session_file(path: str) -> dict | None:
+    try:
+        with open(path, encoding="utf-8") as f:
+            data = json.load(f)
+    except Exception:
+        return None
+    if not isinstance(data, dict) or not isinstance(data.get("history"), list):
+        return None
+    if not data.get("id"):
+        data["id"] = os.path.splitext(os.path.basename(path))[0]
+    if not isinstance(data.get("title"), str):
+        data["title"] = ""
+    return data
+
+
+def list_sessions(limit: int | None = 50) -> list[dict]:
+    directory = sessions_path()
+    try:
+        names = os.listdir(directory)
+    except OSError:
+        return []
+    sessions = []
+    for name in names:
+        if not name.endswith(".json"):
+            continue
+        data = read_session_file(os.path.join(directory, name))
+        if data:
+            sessions.append(data)
+    sessions.sort(key=lambda s: s.get("updated") or s.get("created") or 0, reverse=True)
+    return sessions if limit is None else sessions[:limit]
+
+
+def human_age(timestamp) -> str:
+    try:
+        seconds = max(0, int(time.time()) - int(timestamp or 0))
+    except (TypeError, ValueError):
+        seconds = 0
+    if seconds < 60:
+        return "just now"
+    if seconds < 3600:
+        return f"{seconds // 60}m ago"
+    if seconds < 86400:
+        return f"{seconds // 3600}h ago"
+    return f"{seconds // 86400}d ago"
+
+
+def show_sessions() -> None:
+    sessions = list_sessions()
+    if not sessions:
+        print(f"{DIM}no saved sessions yet{RESET}")
+        return
+    current = STATE["session"].get("id")
+    print(f"\n{DIM}  sessions{RESET}")
+    for sess in sessions:
+        sid = str(sess.get("id") or "?")
+        title = one_line(sess.get("title") or "untitled")
+        age = human_age(sess.get("updated"))
+        cwd = os.path.basename(str(sess.get("cwd") or "").rstrip("/"))
+        active = sid == current
+        marker = f"{ACCENT}\u25cf{RESET}" if active else " "
+        ident = f"{ACCENT}{sid}{RESET}" if active else f"{DIM}{sid}{RESET}"
+        extra = f"{DIM}  \u00b7  {cwd}{RESET}" if cwd else ""
+        print(f"  {marker} {ident}  {DIM}{age:<8}{RESET}  {title}{extra}")
+    print()
+
+
+def find_session(query: str) -> dict | None:
+    query = query.strip()
+    if not query:
+        return None
+    sessions = list_sessions(limit=None)
+    for sess in sessions:
+        if str(sess.get("id")) == query:
+            return sess
+    prefix = [s for s in sessions if str(s.get("id", "")).startswith(query)]
+    if prefix:
+        return prefix[0]
+    lowered = query.lower()
+    for sess in sessions:
+        if lowered in str(sess.get("title") or "").lower():
+            return sess
+    return None
+
+
+def resume_session(
+    query: str, history: list[dict], models: list[str], quiet: bool = False
+) -> bool:
+    sess = find_session(query)
+    if not sess:
+        if not quiet:
+            result_line(False, f"no session matching {query!r}")
+        return False
+    history[:] = sess.get("history") or []
+    STATE["session"] = {
+        "id": sess.get("id"),
+        "title": sess.get("title") or "",
+        "created": sess.get("created"),
+        "updated": sess.get("updated"),
+    }
+    model = sess.get("model")
+    if model in models:
+        STATE["model"] = model
+    cwd = sess.get("cwd")
+    if cwd and os.path.isdir(cwd):
+        STATE["cwd"] = cwd
+    STATE["compactions"] = 0
+    STATE["compact_after"] = 0
+    refresh_context(history, STATE["model"])
+    if not quiet:
+        result_line(
+            True,
+            f"resumed {sess.get('id')} \u00b7 {one_line(sess.get('title') or 'untitled')}"
+            f" \u00b7 {len(history)} items",
+        )
+    return True
+
+
+def delete_session(query: str, notify=None) -> bool:
+    """Delete a session; return True if it was the active session."""
+    report = notify or result_line
+    sess = find_session(query)
+    if not sess:
+        report(False, f"no session matching {query!r}")
+        return False
+    path = os.path.join(sessions_path(), str(sess.get("id")) + ".json")
+    try:
+        os.remove(path)
+    except OSError as exc:
+        report(False, f"could not delete session: {exc}")
+        return False
+    deleted_current = STATE["session"].get("id") == sess.get("id")
+    if deleted_current:
+        STATE["session"] = new_session_state()
+    report(True, f"deleted {sess.get('id')}")
+    return deleted_current
+
+
+def begin_session(history: list[dict], title: str = "") -> None:
+    history.clear()
+    STATE["session"] = new_session_state()
+    if title:
+        STATE["session"]["title"] = session_title(title)
+    STATE["compactions"] = 0
+    STATE["compact_after"] = 0
+    set_usage(0)
+
+
+# ---------------------------------------------------------------------------
+# Banner and prompt
+# ---------------------------------------------------------------------------
+
+
+def logo_lines() -> list[str]:
+    rows = [
+        "".join("\u2588" if bit == "1" else " " for bit in bits)
+        for bits in LOGO_BITS
+    ]
+    if term_width() < max(len(row) for row in rows) + 2:
+        return ["\u2588 T \u2588"]
+    return rows
+
+
+def print_banner() -> None:
+    clear_screen()
+    rows = term_size()[0] - PROMPT_ROWS
+    top = max(1, min(4, (rows - 14) // 3)) if rows >= 18 else 0
+    sys.stdout.write("\n" * top)
+    centered(logo_lines(), GRAY)
+    sys.stdout.write("\n")
+    hint_line("\u2022  toren cli  \u2022", ACCENT)
+    sys.stdout.write("\n")
+    cwd_name = os.path.basename(STATE["cwd"].rstrip("/")) or STATE["cwd"]
+    hint_line(f"{STATE['model']}  \u00b7  {cwd_name}")
+    sys.stdout.write("\n")
+    title = STATE["session"].get("title")
+    if title:
+        hint_line(f"session \u00b7 {title}", ACCENT_DIM)
+        sys.stdout.write("\n")
+    hint_line("/help for commands")
+    sys.stdout.write("\n")
+    sys.stdout.flush()
+
+
+class Prompt:
+    """Bottom-pinned rounded input with history and a status footer."""
+
+    def __init__(self) -> None:
+        self.history: list[str] = []
+        self.hist_idx = 0
+
+    def _status(self, w: int) -> str:
+        left = "/help"
+        name = os.path.basename(STATE["cwd"].rstrip("/")) or STATE["cwd"]
+        options = [
+            f"{STATE['model']}  \u00b7  {name}  \u00b7  {STATE['context']}% context left",
+            f"{name}  \u00b7  {STATE['context']}% context left",
+            f"{STATE['context']}% context left",
+            f"{STATE['context']}%",
+        ]
+        right = options[-1]
+        for option in options:
+            if len(left) + len(option) + 4 <= w:
+                right = option
+                break
+        gap = max(1, w - len(left) - len(right) - 2)
+        return (" " + left + " " * gap + right + " ")[:w]
+
+    def _render(self, buf: list[str], pos: int, placeholder: str) -> None:
+        if not sys.stdout.isatty():
+            return
+        msg_rows, w = reserve_composer()
+        margin = 2 if w >= 32 else 0
+        box_w = max(12, w - 2 * margin)
+        # The box interior is box_w - 4 cells: "│ " + text_area + " │".
+        # Two of those cells are the "› " prompt, leaving text_w for input.
+        text_w = max(1, box_w - 6)
+        text = "".join(buf)
+        if text:
+            if len(text) > text_w:
+                tail = text[-(text_w - 1):] if text_w > 1 else ""
+                visible = "\u2026" + tail
+                cursor = text_w
+            else:
+                visible = text
+                cursor = min(pos, len(visible))
+            content = f"{ACCENT}\u203a {FG_DEFAULT}{visible}"
+            pad = " " * max(0, text_w - len(visible))
+        else:
+            ph = placeholder[:text_w]
+            cursor = 0
+            content = f"{ACCENT}\u203a {FG_DEFAULT}{DIM}{ph}{DIM_OFF}"
+            pad = " " * max(0, text_w - len(ph))
+
+        top = " " * margin + "\u250c" + "\u2500" * (box_w - 2) + "\u2510"
+        body = " " * margin + "\u2502 " + content + pad + f"{BORDER} \u2502"
+        bottom = " " * margin + "\u2514" + "\u2500" * (box_w - 2) + "\u2518"
+        footer = self._status(max(1, w - 1))
+
+        base = msg_rows + 1
+        lines = [
+            f"{BORDER}{top}{RESET}",
+            f"{BORDER}{body}{RESET}",
+            f"{BORDER}{bottom}{RESET}",
+            f"{GRAY}{footer}{RESET}",
+        ]
+        for offset, line in enumerate(lines):
+            sys.stdout.write(f"\x1b[{base + offset};1H\x1b[2K{line}")
+        # 1-based column of the first input character is margin + 5.
+        sys.stdout.write(f"\x1b[{base + 1};{margin + 5 + cursor}H")
+        sys.stdout.flush()
+
+    def _commit(self, line: str) -> None:
+        if not sys.stdout.isatty():
+            sys.stdout.write(f"{ACCENT}  \u203a {RESET}{line}\n")
+            sys.stdout.flush()
+            return
+        msg_rows, w = reserve_composer()
+        for offset in range(1, PROMPT_ROWS + 1):
+            sys.stdout.write(f"\x1b[{msg_rows + offset};1H\x1b[2K")
+        shown = line if len(line) <= w - 4 else line[: max(0, w - 5)] + "\u2026"
+        # Write on the last row of the scroll region, then newline to scroll it up.
+        sys.stdout.write(f"\x1b[{msg_rows};1H\x1b[2K{ACCENT}  \u203a {RESET}{shown}\n")
+        sys.stdout.flush()
+
+    def read(self, placeholder: str) -> str | None:
+        if not sys.stdin.isatty():
+            try:
+                return input("  \u203a  ")
+            except EOFError:
+                return None
+
+        fd = sys.stdin.fileno()
+        old = termios.tcgetattr(fd)
+        buf: list[str] = []
+        pos = 0
+        self.hist_idx = len(self.history)
+        draft = ""
+        raw = termios.tcgetattr(fd)
+        raw[3] &= ~(termios.ECHO | termios.ICANON | termios.IEXTEN | termios.ISIG)
+        raw[0] &= ~(termios.IXON | termios.ICRNL)
+        raw[6][termios.VMIN] = 1
+        raw[6][termios.VTIME] = 0
+        try:
+            termios.tcsetattr(fd, termios.TCSANOW, raw)
+            while True:
+                self._render(buf, pos, placeholder)
+                ch = sys.stdin.read(1)
+                if ch == "":
+                    raise EOFError
+                if ch == "\x03":
+                    raise KeyboardInterrupt
+                if ch == "\x04":
+                    if buf:
+                        if pos < len(buf):
+                            buf.pop(pos)
+                    else:
+                        raise EOFError
+                    continue
+                if ch in ("\r", "\n"):
+                    line = "".join(buf).strip()
+                    if line:
+                        self.history.append(line)
+                    self._commit(line)
+                    return line
+                if ch in ("\x7f", "\x08"):
+                    if pos > 0:
+                        buf.pop(pos - 1)
+                        pos -= 1
+                    continue
+                if ch == "\x15":  # Ctrl-U
+                    buf, pos = [], 0
+                    continue
+                if ch == "\x0b":  # Ctrl-K
+                    del buf[pos:]
+                    continue
+                if ch == "\x17":  # Ctrl-W
+                    start = pos
+                    while start > 0 and buf[start - 1] == " ":
+                        start -= 1
+                    while start > 0 and buf[start - 1] != " ":
+                        start -= 1
+                    del buf[start:pos]
+                    pos = start
+                    continue
+                if ch == "\x01":  # Ctrl-A
+                    pos = 0
+                    continue
+                if ch == "\x05":  # Ctrl-E
+                    pos = len(buf)
+                    continue
+                if ch == "\x1b":
+                    seq = ""
+                    while select.select([fd], [], [], 0.01)[0]:
+                        seq += sys.stdin.read(1)
+                    if seq in ("[A", "[B"):
+                        if self.history:
+                            if seq == "[A" and self.hist_idx > 0:
+                                if self.hist_idx == len(self.history):
+                                    draft = "".join(buf)
+                                self.hist_idx -= 1
+                                entry = self.history[self.hist_idx]
+                                buf, pos = list(entry), len(entry)
+                            elif seq == "[B" and self.hist_idx < len(self.history):
+                                self.hist_idx += 1
+                                entry = (
+                                    draft
+                                    if self.hist_idx == len(self.history)
+                                    else self.history[self.hist_idx]
+                                )
+                                buf, pos = list(entry), len(entry)
+                    elif seq == "[D":
+                        pos = max(0, pos - 1)
+                    elif seq == "[C":
+                        pos = min(len(buf), pos + 1)
+                    elif seq in ("[H", "[F", "OH", "OF"):
+                        pos = 0 if seq in ("[H", "OH") else len(buf)
+                    elif seq in ("[1~", "[7~"):
+                        pos = 0
+                    elif seq in ("[4~", "[8~"):
+                        pos = len(buf)
+                    elif seq == "[3~":
+                        if pos < len(buf):
+                            buf.pop(pos)
+                    continue
+                if ch.isprintable():
+                    buf.insert(pos, ch)
+                    pos += 1
+        finally:
+            termios.tcsetattr(fd, termios.TCSADRAIN, old)
+
+
+# ---------------------------------------------------------------------------
+# Thinking dropdown
+# ---------------------------------------------------------------------------
+
+THINKING_PREFIXES = (
+    "the user wants me to ",
+    "the user asks me to ",
+    "the user asked me to ",
+    "the user wants ",
+    "the user is asking ",
+    "i need to ",
+    "i should ",
+    "i will ",
+    "i'll ",
+    "i am going to ",
+    "i'm going to ",
+    "we need to ",
+    "we need ",
+    "we should ",
+    "we can ",
+    "i need ",
+    "i can ",
+    "let me ",
+)
+
+THINKING_FILLERS = ("okay, ", "ok, ", "alright, ", "first, ", "so, ")
+
+
+def thinking_title(text: str, limit: int = 56) -> str:
+    """Turn the first line of reasoning into a short dropdown label."""
+    for line in text.splitlines():
+        line = line.strip()
+        line = re.sub(r"^[-*\u2022#>]+", "", line).strip()
+        line = re.sub(r"^\d+[.)]\s*", "", line)
+        if not line:
+            continue
+        sentence = re.split(r"(?<=[.!?])\s", line)[0].strip()
+        while True:
+            original = sentence
+            lowered = sentence.lower()
+            for prefix in THINKING_PREFIXES:
+                if lowered.startswith(prefix):
+                    sentence = sentence[len(prefix):]
+                    break
+            for filler in THINKING_FILLERS:
+                if sentence.lower().startswith(filler):
+                    sentence = sentence[len(filler):]
+                    break
+            if sentence == original:
+                break
+        sentence = sentence.strip().rstrip(" .,:;!?")
+        if not sentence:
+            continue
+        if len(sentence) > 1 and sentence[0].isupper() and sentence[1].islower():
+            sentence = sentence[0].lower() + sentence[1:]
+        if len(sentence) > limit:
+            cut = sentence[: limit - 1]
+            if " " in cut:
+                cut = cut.rsplit(" ", 1)[0]
+            sentence = cut.rstrip(" ,.;:") + "\u2026"
+        return sentence
+    return ""
+
+
+class Thinking:
+    """Collapsible thinking block with a shimmering waiting header."""
+
+    def __init__(self) -> None:
+        self.started = False
+        self.at_line_start = True
+        self.title = ""
+        self._pending = ""
+        self._stop = threading.Event()
+        self._thread: threading.Thread | None = None
+        self._lock = threading.Lock()
+        self._animating = False
+
+    # -- shimmer while waiting for the first token -------------------------
+    def start_waiting(self) -> None:
+        if self.started or self._animating or not sys.stdout.isatty():
+            return
+        self._stop.clear()
+        self._animating = True
+        self._thread = threading.Thread(target=self._shine, daemon=True)
+        self._thread.start()
+
+    def stop_waiting(self) -> None:
+        if not self._animating:
+            return
+        self._animating = False
+        self._stop.set()
+        if self._thread:
+            self._thread.join(timeout=0.4)
+            self._thread = None
+        with self._lock:
+            sys.stdout.write("\r\x1b[2K")
+            sys.stdout.flush()
+
+    def _shine(self) -> None:
+        word = "thinking:"
+        span = len(word) + 7
+        frame = 0
+        while not self._stop.is_set():
+            letters = []
+            for index, char in enumerate(word):
+                distance = (index - frame) % span
+                color = (
+                    SHIMMER_COLORS[distance]
+                    if distance < len(SHIMMER_COLORS)
+                    else SHIMMER_COLORS[-1]
+                )
+                letters.append(f"\x1b[38;5;{color}m{char}")
+            with self._lock:
+                if self._stop.is_set():
+                    break
+                sys.stdout.write(
+                    f"\r\x1b[2K{GRAY}  \u25b8 {RESET}"
+                    + "".join(letters)
+                    + f"{RESET}{GRAY}  \u00b7\u00b7\u00b7{RESET}"
+                )
+                sys.stdout.flush()
+            frame += 1
+            self._stop.wait(0.07)
+
+    # -- settled header and body -------------------------------------------
+    def _header(self) -> None:
+        expanded = STATE.get("show_thinking", True)
+        caret = "\u25be" if expanded else "\u25b8"
+        suffix = f"{DIM}{GRAY}: {self.title}{RESET}" if self.title else ""
+        if not sys.stdout.isatty():
+            sys.stdout.write(f"{GOLD}  {caret} thinking{RESET}{suffix}\n")
+            sys.stdout.flush()
+            return
+        # Fade the shimmer down into the settled amber header.
+        for color in FADE_COLORS:
+            with self._lock:
+                sys.stdout.write(
+                    f"\r\x1b[2K{GOLD}  {caret} "
+                    f"\x1b[38;5;{color}mthinking{RESET}{suffix}"
+                )
+                sys.stdout.flush()
+            time.sleep(0.035)
+        with self._lock:
+            sys.stdout.write(
+                f"\r\x1b[2K{ACCENT_DIM}  {caret} thinking{RESET}{suffix}\n"
+            )
+            sys.stdout.flush()
+
+    def _body(self, text: str) -> None:
+        chunks = [GRAY]
+        for char in text:
+            if self.at_line_start:
+                chunks.append("  \u2502 ")
+                self.at_line_start = False
+            chunks.append(char)
+            if char == "\n":
+                self.at_line_start = True
+        sys.stdout.write("".join(chunks) + RESET)
+        sys.stdout.flush()
+
+    def write(self, text: str) -> None:
+        if not text:
+            return
+        if not self.started:
+            self._pending += text
+            if len(self._pending) < 40 and "\n" not in self._pending:
+                return
+            text, self._pending = self._pending, ""
+            self.stop_waiting()
+            self.started = True
+            self.title = thinking_title(text)
+            self._header()
+            self.at_line_start = True
+        else:
+            self.stop_waiting()
+        if STATE.get("show_thinking", True):
+            self._body(text)
+
+    def finish(self) -> None:
+        self.stop_waiting()
+        if not self.started and self._pending:
+            text, self._pending = self._pending, ""
+            self.started = True
+            self.title = thinking_title(text)
+            self._header()
+            self.at_line_start = True
+            if STATE.get("show_thinking", True):
+                self._body(text)
+        if self.started and not self.at_line_start:
+            sys.stdout.write(RESET + "\n")
+            sys.stdout.flush()
+            self.at_line_start = True
+
+
+# ---------------------------------------------------------------------------
+# Tool rendering and execution
+# ---------------------------------------------------------------------------
+
+
+def tool_prompt(name: str, detail: str) -> None:
+    label = preparing_label(name)
+    detail = detail.strip()
+    room = max(10, term_width() - len(label) - 8)
+    if len(detail) > room:
+        detail = detail[: room - 1] + "\u2026"
+    suffix = f" {detail}" if detail else ""
+    sys.stdout.write(f"{ACCENT}  \u2022 {RESET}{label}{suffix}\n")
+    sys.stdout.flush()
+
+
+def show_output(text: str, max_lines: int = 6) -> None:
+    lines = text.strip().splitlines()
+    if not lines:
+        return
+    room = max(10, term_width() - 8)
+    for line in lines[:max_lines]:
+        if len(line) > room:
+            line = line[: room - 1] + "\u2026"
+        sys.stdout.write(f"{GRAY}  \u2502 {line}{RESET}\n")
+    if len(lines) > max_lines:
+        sys.stdout.write(
+            f"{GRAY}  \u2502 \u2026 {len(lines) - max_lines} more lines{RESET}\n"
+        )
+    sys.stdout.flush()
+
+
+def result_line(ok: bool, detail: str) -> None:
+    color = GREEN if ok else RED
+    mark = "\u2713" if ok else "\u2717"
+    sys.stdout.write(f"{color}  {mark} {detail}{RESET}\n")
+    sys.stdout.flush()
+
+
+def resolve_path(path: str) -> str:
+    path = os.path.expanduser(path or ".")
+    if os.path.isabs(path):
+        return path
+    return os.path.join(STATE["cwd"], path)
+
+
+def approve(name: str, detail: str) -> bool:
+    if STATE["auto_yes"]:
+        return True
+    sys.stdout.write(
+        f"{ACCENT}  allow {name}?{RESET} {DIM}{detail}{RESET} {DIM}[y/N/a]{RESET} "
+    )
+    sys.stdout.flush()
+    try:
+        answer = input().strip().lower()
+    except EOFError:
+        return False
+    if answer == "a":
+        STATE["auto_yes"] = True
+        return True
+    return answer in ("y", "yes")
+
+
+def _clamp_int(value, default: int, lo: int, hi: int) -> int:
+    try:
+        number = int(value)
+    except (TypeError, ValueError):
+        number = default
+    return max(lo, min(hi, number))
+
+
+def _tool_fail(report, detail: str, message: str) -> str:
+    report(False, detail)
+    return message
+
+
+TOOL_SKIP_DIRS = {
+    ".git",
+    ".hg",
+    ".svn",
+    "node_modules",
+    "__pycache__",
+    ".venv",
+    "venv",
+    ".tox",
+    ".mypy_cache",
+    ".pytest_cache",
+    ".ruff_cache",
+    "dist",
+    "build",
+    ".next",
+    "target",
+    ".cache",
+    ".idea",
+    ".vscode",
+}
+
+
+def run_tool(
+    name: str,
+    args: dict,
+    approval_fn=None,
+    on_result=None,
+    on_output=None,
+    cancel_event=None,
+) -> str:
+    approve_fn = approval_fn or approve
+    report = on_result or result_line
+    preview = on_output or show_output
+    name = canonical_tool(name)
+    if not isinstance(args, dict):
+        args = {}
+
+    if name == "shell":
+        cmd = str(args.get("command", ""))
+        if not cmd.strip():
+            return _tool_fail(report, "shell", "Missing command.")
+        if not approve_fn("shell", cmd):
+            report(False, "denied")
+            return "User denied this command."
+        timeout = _clamp_int(args.get("timeout"), 180, 1, 600)
+        cwd = str(args.get("cwd") or STATE["cwd"])
+        if not os.path.isabs(cwd):
+            cwd = os.path.join(STATE["cwd"], cwd)
+        proc = None
+
+        def kill_proc():
+            if proc is None:
+                return
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except Exception:
+                try:
+                    proc.kill()
+                except Exception:
+                    pass
+
+        try:
+            proc = subprocess.Popen(
+                ["bash", "-lc", cmd],
+                cwd=cwd,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                start_new_session=True,
+            )
+            deadline = time.monotonic() + timeout
+            if cancel_event is None:
+                try:
+                    stdout, stderr = proc.communicate(timeout=timeout)
+                except subprocess.TimeoutExpired:
+                    kill_proc()
+                    stdout, stderr = proc.communicate()
+                    report(False, "timed out")
+                    return f"Command timed out after {timeout}s."
+            else:
+                stdout, stderr = "", ""
+                while True:
+                    if cancel_event.is_set():
+                        kill_proc()
+                        stdout, stderr = proc.communicate()
+                        report(False, "cancelled")
+                        return "Command cancelled by user."
+                    if time.monotonic() > deadline:
+                        kill_proc()
+                        stdout, stderr = proc.communicate()
+                        report(False, "timed out")
+                        return f"Command timed out after {timeout}s."
+                    try:
+                        stdout, stderr = proc.communicate(timeout=0.1)
+                        break
+                    except subprocess.TimeoutExpired:
+                        continue
+            out = (stdout or "") + (
+                ("\n[stderr]\n" + stderr) if stderr else ""
+            )
+            report(proc.returncode == 0, f"exit {proc.returncode}")
+            preview(out if out.strip() else "")
+            return out.strip()[:20000] or f"exit {proc.returncode}"
+        except KeyboardInterrupt:
+            kill_proc()
+            if proc is not None:
+                try:
+                    proc.communicate()
+                except Exception:
+                    pass
+            report(False, "interrupted")
+            raise
+        except Exception as exc:
+            report(False, str(exc))
+            return f"Command failed: {exc}"
+
+    if name == "read_file":
+        raw = str(args.get("path", "") or "")
+        if not raw.strip():
+            return _tool_fail(report, "read", "Missing path.")
+        path = resolve_path(raw)
+        max_bytes = _clamp_int(args.get("max_bytes"), 40000, 1000, 200000)
+        try:
+            with open(path, encoding="utf-8", errors="replace") as f:
+                data = f.read()
+        except Exception as exc:
+            return _tool_fail(report, f"read {raw}", f"Could not read {raw}: {exc}")
+        report(True, f"read {raw}")
+        start = args.get("start_line")
+        end = args.get("end_line")
+        if start is not None or end is not None:
+            lines = data.splitlines()
+            first = _clamp_int(start, 1, 1, max(1, len(lines) + 1))
+            last = _clamp_int(end, len(lines), 1, max(1, len(lines)))
+            if last < first:
+                return f"Empty line range ({first}-{last}); file has {len(lines)} lines."
+            selected = lines[first - 1 : last]
+            numbered = "\n".join(
+                f"{first + i:5d}| {line}" for i, line in enumerate(selected)
+            )
+            result = numbered or "(empty)"
+            if len(result) > max_bytes:
+                result = result[:max_bytes] + f"\n...[truncated at {max_bytes} chars]..."
+            if on_output is not None:
+                preview(result)
+            return result
+        clipped = data[:max_bytes]
+        if len(data) > max_bytes:
+            clipped += (
+                f"\n...[truncated: file is {len(data)} chars;"
+                f" showing first {max_bytes}]..."
+            )
+        if on_output is not None:
+            preview(clipped)
+        return clipped or "(empty file)"
+
+    if name == "write_file":
+        raw = str(args.get("path", "") or "")
+        if not raw.strip():
+            return _tool_fail(report, "write", "Missing path.")
+        if "content" not in args or args.get("content") is None:
+            return _tool_fail(report, f"write {raw}", "Missing content.")
+        content = str(args.get("content", ""))
+        append = bool(args.get("append"))
+        path = resolve_path(raw)
+        if not approve_fn("write", raw):
+            report(False, "denied")
+            return "User denied this write."
+        try:
+            parent = os.path.dirname(os.path.abspath(path))
+            if parent:
+                os.makedirs(parent, exist_ok=True)
+            with open(path, "a" if append else "w", encoding="utf-8") as f:
+                f.write(content)
+            detail = (
+                f"{'appended' if append else 'wrote'} {len(content)} bytes to {raw}"
+            )
+            report(True, detail)
+            return detail
+        except Exception as exc:
+            return _tool_fail(report, f"write {raw}", f"Could not write {raw}: {exc}")
+
+    if name == "edit_file":
+        raw = str(args.get("path", "") or "")
+        if not raw.strip():
+            return _tool_fail(report, "edit", "Missing path.")
+        old = args.get("old_string")
+        new = args.get("new_string")
+        if not isinstance(old, str) or not isinstance(new, str):
+            return _tool_fail(
+                report, f"edit {raw}", "old_string and new_string must be strings."
+            )
+        if old == "":
+            return _tool_fail(
+                report,
+                f"edit {raw}",
+                "old_string must not be empty; use write_file with append=true to append.",
+            )
+        if old == new:
+            return _tool_fail(
+                report, f"edit {raw}", "old_string and new_string are identical."
+            )
+        path = resolve_path(raw)
+        try:
+            with open(path, encoding="utf-8") as f:
+                data = f.read()
+        except Exception as exc:
+            return _tool_fail(report, f"edit {raw}", f"Could not read {raw}: {exc}")
+        count = data.count(old)
+        replace_all = bool(args.get("replace_all"))
+        if count == 0:
+            return _tool_fail(report, f"edit {raw}", f"old_string not found in {raw}.")
+        if count > 1 and not replace_all:
+            return _tool_fail(
+                report,
+                f"edit {raw}",
+                f"old_string matches {count} times in {raw}; add context or set replace_all=true.",
+            )
+        updated = data.replace(old, new) if replace_all else data.replace(old, new, 1)
+        if not approve_fn("edit", raw):
+            report(False, "denied")
+            return "User denied this edit."
+        try:
+            with open(path, "w", encoding="utf-8") as f:
+                f.write(updated)
+        except Exception as exc:
+            return _tool_fail(report, f"edit {raw}", f"Could not write {raw}: {exc}")
+        replacements = count if replace_all else 1
+        detail = f"edited {raw} \u00b7 {replacements} replacement(s)"
+        report(True, detail)
+        return detail
+
+    if name == "multi_edit":
+        raw = str(args.get("path", "") or "")
+        edits = args.get("edits")
+        if not raw.strip():
+            return _tool_fail(report, "edit", "Missing path.")
+        if not isinstance(edits, list) or not edits:
+            return _tool_fail(report, f"edit {raw}", "edits must be a non-empty list.")
+        path = resolve_path(raw)
+        try:
+            with open(path, encoding="utf-8") as f:
+                data = f.read()
+        except Exception as exc:
+            return _tool_fail(report, f"edit {raw}", f"Could not read {raw}: {exc}")
+        original = data
+        for i, edit in enumerate(edits, 1):
+            if not isinstance(edit, dict):
+                return _tool_fail(report, f"edit {raw}", f"edit #{i} must be an object.")
+            old = edit.get("old_string")
+            new = edit.get("new_string")
+            if not isinstance(old, str) or not isinstance(new, str) or old == "":
+                return _tool_fail(
+                    report,
+                    f"edit {raw}",
+                    f"edit #{i} needs a non-empty old_string and string new_string.",
+                )
+            count = data.count(old)
+            replace_all = bool(edit.get("replace_all"))
+            if count == 0:
+                return _tool_fail(report, f"edit {raw}", f"edit #{i}: old_string not found.")
+            if count > 1 and not replace_all:
+                return _tool_fail(
+                    report,
+                    f"edit {raw}",
+                    f"edit #{i}: old_string matches {count} times; add context or set replace_all=true.",
+                )
+            data = data.replace(old, new) if replace_all else data.replace(old, new, 1)
+        if data == original:
+            return _tool_fail(report, f"edit {raw}", "No changes were made.")
+        if not approve_fn("edit", raw):
+            report(False, "denied")
+            return "User denied this edit."
+        try:
+            with open(path, "w", encoding="utf-8") as f:
+                f.write(data)
+        except Exception as exc:
+            return _tool_fail(report, f"edit {raw}", f"Could not write {raw}: {exc}")
+        detail = f"edited {raw} \u00b7 {len(edits)} edit(s)"
+        report(True, detail)
+        return detail
+
+    if name == "delete_path":
+        raw = str(args.get("path", "") or "")
+        if not raw.strip():
+            return _tool_fail(report, "delete", "Missing path.")
+        path = resolve_path(raw)
+        normalized = os.path.abspath(path)
+        protected = {
+            os.path.abspath("/"),
+            os.path.abspath(os.path.expanduser("~")),
+            os.path.abspath(STATE["cwd"]),
+        }
+        if normalized in protected:
+            return _tool_fail(
+                report, f"delete {raw}", f"Refusing to delete protected path {raw}."
+            )
+        if not os.path.lexists(path):
+            return _tool_fail(report, f"delete {raw}", f"Path not found: {raw}")
+        recursive = bool(args.get("recursive"))
+        if os.path.isdir(path) and not os.path.islink(path):
+            try:
+                empty = not os.listdir(path)
+            except OSError as exc:
+                return _tool_fail(
+                    report, f"delete {raw}", f"Could not inspect {raw}: {exc}"
+                )
+            if not empty and not recursive:
+                return _tool_fail(
+                    report,
+                    f"delete {raw}",
+                    f"{raw} is not empty; pass recursive=true to delete it.",
+                )
+        if not approve_fn("delete", raw):
+            report(False, "denied")
+            return "User denied this delete."
+        try:
+            if os.path.isdir(path) and not os.path.islink(path):
+                if recursive:
+                    shutil.rmtree(path)
+                else:
+                    os.rmdir(path)
+            else:
+                os.unlink(path)
+        except Exception as exc:
+            return _tool_fail(report, f"delete {raw}", f"Could not delete {raw}: {exc}")
+        report(True, f"deleted {raw}")
+        return f"Deleted {raw}."
+
+    if name == "move_path":
+        raw_src = str(
+            args.get("source") or args.get("src") or args.get("path") or ""
+        )
+        raw_dst = str(
+            args.get("destination") or args.get("dest") or args.get("to") or ""
+        )
+        if not raw_src.strip() or not raw_dst.strip():
+            return _tool_fail(report, "move", "source and destination are required.")
+        src = resolve_path(raw_src)
+        dst = resolve_path(raw_dst)
+        if not os.path.lexists(src):
+            return _tool_fail(report, f"move {raw_src}", f"Source not found: {raw_src}")
+        overwrite = bool(args.get("overwrite"))
+        if os.path.lexists(dst) and not overwrite:
+            return _tool_fail(
+                report,
+                f"move {raw_src}",
+                f"Destination exists: {raw_dst} (set overwrite=true to replace).",
+            )
+        if not approve_fn("move", f"{raw_src} \u2192 {raw_dst}"):
+            report(False, "denied")
+            return "User denied this move."
+        try:
+            if os.path.lexists(dst) and overwrite:
+                if os.path.isdir(dst) and not os.path.islink(dst):
+                    shutil.rmtree(dst)
+                else:
+                    os.unlink(dst)
+            parent = os.path.dirname(os.path.abspath(dst))
+            if parent:
+                os.makedirs(parent, exist_ok=True)
+            shutil.move(src, dst)
+        except Exception as exc:
+            return _tool_fail(
+                report, f"move {raw_src}", f"Could not move {raw_src}: {exc}"
+            )
+        detail = f"moved {raw_src} \u2192 {raw_dst}"
+        report(True, detail)
+        return detail
+
+    if name == "make_dir":
+        raw = str(args.get("path", "") or "")
+        if not raw.strip():
+            return _tool_fail(report, "mkdir", "Missing path.")
+        if not approve_fn("mkdir", raw):
+            report(False, "denied")
+            return "User denied creating this directory."
+        path = resolve_path(raw)
+        try:
+            os.makedirs(path, exist_ok=True)
+        except Exception as exc:
+            return _tool_fail(report, f"mkdir {raw}", f"Could not create {raw}: {exc}")
+        report(True, f"mkdir {raw}")
+        return f"Created directory {raw}."
+
+    if name == "list_dir":
+        raw = str(args.get("path", ".") or ".")
+        path = resolve_path(raw)
+        show_all = bool(
+            args.get("all") or args.get("hidden") or args.get("include_hidden")
+        )
+        verbose = bool(args.get("verbose") or args.get("long"))
+        try:
+            names = sorted(os.listdir(path))
+        except Exception as exc:
+            return _tool_fail(report, f"list {raw}", f"Could not list {raw}: {exc}")
+        if not show_all:
+            names = [n for n in names if not n.startswith(".")]
+        lines = []
+        for entry in names[:500]:
+            full = os.path.join(path, entry)
+            is_dir = os.path.isdir(full) and not os.path.islink(full)
+            suffix = "/" if is_dir else ("@" if os.path.islink(full) else "")
+            if verbose:
+                try:
+                    st = os.lstat(full)
+                    stamp = time.strftime(
+                        "%Y-%m-%d %H:%M", time.localtime(st.st_mtime)
+                    )
+                    lines.append(f"{entry}{suffix}  {st.st_size:>8}  {stamp}")
+                except OSError:
+                    lines.append(f"{entry}{suffix}")
+            else:
+                lines.append(f"{entry}{suffix}")
+        if len(names) > 500:
+            lines.append(f"... {len(names) - 500} more entries")
+        result = "\n".join(lines) if lines else "(empty)"
+        report(True, f"listed {raw}")
+        if on_output is not None:
+            preview(result)
+        return result
+
+    if name == "tree":
+        raw = str(args.get("path", ".") or ".")
+        path = resolve_path(raw)
+        if not os.path.isdir(path):
+            return _tool_fail(report, f"tree {raw}", f"Not a directory: {raw}")
+        max_depth = _clamp_int(args.get("max_depth"), 3, 1, 8)
+        max_entries = _clamp_int(args.get("max_entries"), 200, 1, 1000)
+        include_hidden = bool(args.get("include_hidden"))
+        lines = [raw.rstrip("/") + "/"]
+        counted = {"count": 0, "truncated": False}
+
+        def walk_tree(directory: str, depth: int, prefix: str) -> None:
+            if depth > max_depth or counted["truncated"]:
+                return
+            try:
+                entries = sorted(os.listdir(directory))
+            except OSError:
+                return
+            if not include_hidden:
+                entries = [entry for entry in entries if not entry.startswith(".")]
+            dirs = []
+            files = []
+            for entry in entries:
+                full = os.path.join(directory, entry)
+                is_real_dir = os.path.isdir(full) and not os.path.islink(full)
+                if is_real_dir and entry in TOOL_SKIP_DIRS:
+                    continue
+                (dirs if is_real_dir else files).append(entry)
+            for entry in sorted(dirs) + sorted(files):
+                if counted["count"] >= max_entries:
+                    counted["truncated"] = True
+                    return
+                full = os.path.join(directory, entry)
+                is_real_dir = os.path.isdir(full) and not os.path.islink(full)
+                is_link = os.path.islink(full)
+                label = entry + ("/" if is_real_dir else ("@" if is_link else ""))
+                lines.append(prefix + label)
+                counted["count"] += 1
+                if is_real_dir and depth < max_depth:
+                    walk_tree(full, depth + 1, prefix + "  ")
+
+        walk_tree(path, 1, "  ")
+        if counted["truncated"]:
+            lines.append(f"... (stopped at {max_entries} entries)")
+        result = "\n".join(lines)
+        report(True, f"tree {raw} \u00b7 {counted['count']} entries")
+        if on_output is not None:
+            preview(result)
+        return result
+
+    if name == "glob":
+        pattern = str(args.get("pattern", "") or "")
+        if not pattern.strip():
+            return _tool_fail(report, "glob", "Missing pattern.")
+        raw_root = str(args.get("path", ".") or ".")
+        root = resolve_path(raw_root)
+        if not os.path.isdir(root):
+            return _tool_fail(report, f"glob {pattern}", f"Not a directory: {raw_root}")
+        max_results = _clamp_int(args.get("max_results"), 200, 1, 5000)
+        if os.path.isabs(pattern):
+            matches = globlib.glob(pattern, recursive=True)
+        else:
+            matches = globlib.glob(os.path.join(root, pattern), recursive=True)
+        out = []
+        for match in matches:
+            try:
+                rel = os.path.relpath(match, root)
+            except ValueError:
+                rel = match
+            if rel.startswith(".." + os.sep):
+                rel = match
+            if os.path.isdir(match) and not rel.endswith("/"):
+                rel += "/"
+            out.append(rel)
+        out = sorted(set(out))
+        total = len(out)
+        shown = out[:max_results]
+        text = "\n".join(shown) if shown else "(no matches)"
+        if total > len(shown):
+            text += f"\n... {total - len(shown)} more matches"
+        report(True, f"glob {pattern} \u00b7 {total} match(es)")
+        if on_output is not None:
+            preview(text)
+        return text
+
+    if name == "grep":
+        pattern = str(args.get("pattern", "") or "")
+        if not pattern:
+            return _tool_fail(report, "grep", "Missing pattern.")
+        raw_path = str(args.get("path", ".") or ".")
+        target = resolve_path(raw_path)
+        flags = re.IGNORECASE if args.get("ignore_case") else 0
+        try:
+            regex = re.compile(pattern, flags)
+        except re.error as exc:
+            return _tool_fail(report, f"grep {pattern}", f"Invalid regex: {exc}")
+        include_raw = str(args.get("include") or "").strip()
+        includes = [part for part in re.split(r"[,\s]+", include_raw) if part]
+        max_results = _clamp_int(args.get("max_results"), 100, 1, 1000)
+        matches: list[str] = []
+        truncated = False
+
+        def matches_include(rel: str, base: str) -> bool:
+            if not includes:
+                return True
+            for pat in includes:
+                if fnmatch.fnmatch(base, pat) or fnmatch.fnmatch(rel, pat):
+                    return True
+            return False
+
+        def scan_file(full: str, rel: str) -> None:
+            nonlocal truncated
+            try:
+                if os.path.getsize(full) > 4_000_000:
+                    return
+                with open(full, "rb") as f:
+                    raw_bytes = f.read()
+            except OSError:
+                return
+            if b"\x00" in raw_bytes[:4096]:
+                return
+            text = raw_bytes.decode("utf-8", errors="replace")
+            for lineno, line in enumerate(text.splitlines(), 1):
+                if regex.search(line):
+                    snippet = line.strip()
+                    if len(snippet) > 240:
+                        snippet = snippet[:239] + "\u2026"
+                    matches.append(f"{rel}:{lineno}: {snippet}")
+                    if len(matches) >= max_results:
+                        truncated = True
+                        return
+
+        if os.path.isfile(target):
+            scan_file(target, raw_path)
+        elif os.path.isdir(target):
+            for dirpath, dirnames, filenames in os.walk(target):
+                dirnames[:] = sorted(
+                    d
+                    for d in dirnames
+                    if d not in TOOL_SKIP_DIRS
+                    and not os.path.islink(os.path.join(dirpath, d))
+                )
+                for filename in sorted(filenames):
+                    full = os.path.join(dirpath, filename)
+                    if not os.path.isfile(full):
+                        continue
+                    rel = os.path.relpath(full, target)
+                    if not matches_include(rel, filename):
+                        continue
+                    scan_file(full, rel)
+                    if truncated:
+                        break
+                if truncated:
+                    break
+        else:
+            return _tool_fail(report, f"grep {pattern}", f"Path not found: {raw_path}")
+        if matches:
+            body = "\n".join(matches)
+            if truncated:
+                body += f"\n... (stopped at {max_results} matches)"
+        else:
+            body = "(no matches)"
+        report(True, f"grep {pattern} \u00b7 {len(matches)} match(es)")
+        if on_output is not None:
+            preview(body)
+        return body
+
+    if name == "file_info":
+        raw = str(args.get("path", ".") or ".")
+        path = resolve_path(raw)
+        try:
+            st = os.lstat(path)
+        except Exception as exc:
+            return _tool_fail(report, f"info {raw}", f"Could not stat {raw}: {exc}")
+        if os.path.islink(path):
+            kind = "symlink"
+        elif os.path.isdir(path):
+            kind = "directory"
+        elif os.path.isfile(path):
+            kind = "file"
+        else:
+            kind = "other"
+        lines = [
+            f"path: {raw}",
+            f"type: {kind}",
+            f"size: {st.st_size} bytes",
+            f"mode: {oct(st.st_mode & 0o7777)}",
+            f"modified: {time.strftime('%Y-%m-%d %H:%M:%S', time.localtime(st.st_mtime))}",
+            f"changed: {time.strftime('%Y-%m-%d %H:%M:%S', time.localtime(st.st_ctime))}",
+        ]
+        if kind == "symlink":
+            try:
+                lines.append(f"target: {os.readlink(path)}")
+            except OSError:
+                pass
+        if kind == "directory":
+            try:
+                lines.append(f"entries: {len(os.listdir(path))}")
+            except OSError:
+                pass
+        elif kind == "file":
+            if st.st_size <= 100_000_000:
+                try:
+                    digest = hashlib.sha256()
+                    line_count = 0
+                    last = b""
+                    with open(path, "rb") as f:
+                        while True:
+                            chunk = f.read(65536)
+                            if not chunk:
+                                break
+                            digest.update(chunk)
+                            line_count += chunk.count(b"\n")
+                            last = chunk
+                    if st.st_size and not last.endswith(b"\n"):
+                        line_count += 1
+                    lines.append(f"lines: {line_count}")
+                    lines.append(f"sha256: {digest.hexdigest()}")
+                except OSError:
+                    pass
+            else:
+                lines.append("lines/sha256: skipped (file larger than 100MB)")
+        result = "\n".join(lines)
+        report(True, f"info {raw}")
+        if on_output is not None:
+            preview(result)
+        return result
+
+    if name == "diff_files":
+        raw_a = str(args.get("path_a") or args.get("a") or "")
+        raw_b = str(args.get("path_b") or args.get("b") or "")
+        if not raw_a.strip() or not raw_b.strip():
+            return _tool_fail(report, "diff", "path_a and path_b are required.")
+        context = _clamp_int(args.get("context"), 3, 0, 20)
+        try:
+            with open(resolve_path(raw_a), encoding="utf-8", errors="replace") as f:
+                text_a = f.read()
+            with open(resolve_path(raw_b), encoding="utf-8", errors="replace") as f:
+                text_b = f.read()
+        except Exception as exc:
+            return _tool_fail(
+                report, f"diff {raw_a} {raw_b}", f"Could not read files: {exc}"
+            )
+        diff_lines = difflib.unified_diff(
+            text_a.splitlines(keepends=True),
+            text_b.splitlines(keepends=True),
+            fromfile=raw_a,
+            tofile=raw_b,
+            n=context,
+        )
+        result = "".join(diff_lines).strip()
+        if not result:
+            result = "(no differences)"
+        elif len(result) > 40000:
+            result = result[:40000] + "\n...[diff truncated]..."
+        report(True, f"diff {raw_a} {raw_b}")
+        if on_output is not None:
+            preview(result)
+        return result
+
+    if name in ("git_status", "git_diff", "git_log"):
+        raw = str(args.get("path", "") or "")
+        cwd = STATE["cwd"]
+        if raw:
+            target = resolve_path(raw)
+            cwd = target if os.path.isdir(target) else (os.path.dirname(target) or cwd)
+
+        def run_git(argv: list[str]) -> tuple[int, str]:
+            try:
+                proc = subprocess.run(
+                    ["git", "-C", cwd, *argv],
+                    capture_output=True,
+                    text=True,
+                    timeout=30,
+                )
+            except FileNotFoundError:
+                return 127, "git is not installed."
+            except subprocess.TimeoutExpired:
+                return 124, "git command timed out."
+            except Exception as exc:
+                return 1, str(exc)
+            output = (proc.stdout or "") + (("\n" + proc.stderr) if proc.stderr else "")
+            return proc.returncode, output.strip()
+
+        if name == "git_status":
+            code, output = run_git(["status", "--short", "--branch"])
+            detail = "git status"
+        elif name == "git_diff":
+            argv = ["diff"]
+            if args.get("staged"):
+                argv.append("--staged")
+            ref = args.get("ref")
+            if ref:
+                ref = str(ref)
+                if ref.startswith("-"):
+                    return _tool_fail(report, "git diff", f"Invalid ref: {ref}")
+                argv.append(ref)
+            if raw:
+                argv.extend(["--", resolve_path(raw)])
+            code, output = run_git(argv)
+            detail = "git diff"
+        else:
+            limit = _clamp_int(args.get("limit"), 10, 1, 100)
+            argv = [
+                "log",
+                f"-n{limit}",
+                "--date=short",
+                "--pretty=format:%h %ad %an %s",
+            ]
+            if raw:
+                argv.extend(["--", resolve_path(raw)])
+            code, output = run_git(argv)
+            detail = f"git log \u00b7 {limit}"
+        if code != 0:
+            return _tool_fail(report, detail, output or "git command failed.")
+        result = output or "(no output)"
+        report(True, detail)
+        if on_output is not None:
+            preview(result)
+        return result
+
+    if name == "fetch_url":
+        url = str(args.get("url", "") or "").strip()
+        try:
+            parsed = urlparse(url)
+        except ValueError:
+            parsed = None
+        if parsed is None or parsed.scheme not in ("http", "https") or not parsed.netloc:
+            return _tool_fail(report, "fetch", f"Invalid URL: {url}")
+        if not approve_fn("fetch", url):
+            report(False, "denied")
+            return "User denied this request."
+        method = str(args.get("method") or "GET").upper()
+        if method not in ("GET", "POST", "PUT", "PATCH", "DELETE", "HEAD"):
+            return _tool_fail(report, f"fetch {url}", f"Unsupported HTTP method: {method}")
+        headers = args.get("headers")
+        clean_headers: dict[str, str] = {"User-Agent": "toren/1.0"}
+        if isinstance(headers, dict):
+            for key, value in headers.items():
+                clean_headers[str(key)] = str(value)
+        body = args.get("body")
+        data = None
+        if body is not None and method != "GET":
+            data = str(body).encode("utf-8")
+            if not any(k.lower() == "content-type" for k in clean_headers):
+                stripped_body = str(body).lstrip()
+                if stripped_body.startswith(("{", "[")):
+                    clean_headers["Content-Type"] = "application/json"
+        max_chars = _clamp_int(args.get("max_chars"), 20000, 1000, 200000)
+        timeout = _clamp_int(args.get("timeout"), 20, 1, 60)
+        try:
+            request = urllib.request.Request(
+                url, data=data, headers=clean_headers, method=method
+            )
+            with urllib.request.urlopen(request, timeout=timeout) as resp:
+                status = f"HTTP {getattr(resp, 'status', resp.getcode())}"
+                content_type = resp.headers.get("Content-Type", "")
+                charset = resp.headers.get_content_charset() or "utf-8"
+                raw_bytes = resp.read(max_chars * 4 + 1024)
+        except urllib.error.HTTPError as exc:
+            status = f"HTTP {exc.code}"
+            content_type = exc.headers.get("Content-Type", "") if exc.headers else ""
+            charset = (
+                (exc.headers.get_content_charset() if exc.headers else None) or "utf-8"
+            )
+            try:
+                raw_bytes = exc.read(max_chars * 4 + 1024)
+            except Exception:
+                raw_bytes = b""
+            try:
+                body_text = raw_bytes.decode(charset, errors="replace")[:max_chars]
+            except LookupError:
+                body_text = raw_bytes.decode("utf-8", errors="replace")[:max_chars]
+            report(False, f"fetch {url} \u00b7 HTTP {exc.code}")
+            header = status + (f" \u00b7 {content_type}" if content_type else "")
+            return f"{header}\n\n{body_text}" if body_text else header
+        except Exception as exc:
+            return _tool_fail(report, f"fetch {url}", f"Fetch failed: {exc}")
+        try:
+            body_text = raw_bytes.decode(charset, errors="replace")
+        except LookupError:
+            body_text = raw_bytes.decode("utf-8", errors="replace")
+        if len(body_text) > max_chars:
+            body_text = (
+                body_text[:max_chars] + f"\n...[truncated at {max_chars} chars]..."
+            )
+        header = status + (f" \u00b7 {content_type}" if content_type else "")
+        result = f"{header}\n\n{body_text}" if body_text else header
+        report(True, f"fetch {url} \u00b7 {status}")
+        if on_output is not None:
+            preview(result)
+        return result
+
+    if name == "todo_write":
+        todos = args.get("todos")
+        if not isinstance(todos, list):
+            return _tool_fail(report, "plan", "todos must be a list.")
+        cleaned = []
+        for item in todos[:100]:
+            if not isinstance(item, dict):
+                continue
+            content = str(item.get("content", "") or "").strip()
+            if not content:
+                continue
+            status = str(item.get("status", "pending") or "pending").strip().lower()
+            if status in ("done", "complete", "finished"):
+                status = "completed"
+            elif status in ("doing", "active", "in-progress", "in_progress"):
+                status = "in_progress"
+            elif status != "completed":
+                status = "pending"
+            cleaned.append({"content": content, "status": status})
+        STATE["todos"] = cleaned
+        done = sum(1 for item in cleaned if item["status"] == "completed")
+        plan_lines = []
+        for index, item in enumerate(cleaned, 1):
+            box = (
+                "x"
+                if item["status"] == "completed"
+                else ("~" if item["status"] == "in_progress" else " ")
+            )
+            plan_lines.append(f"{index}. [{box}] {item['content']}")
+        result = "\n".join(plan_lines) if plan_lines else "(plan cleared)"
+        report(True, f"plan \u00b7 {done}/{len(cleaned)} done")
+        return result
+
+    if name == "sqlite_query":
+        raw = str(args.get("path", "") or "")
+        query = str(args.get("query", "") or "")
+        if not raw.strip() or not query.strip():
+            return _tool_fail(report, "sqlite", "path and query are required.")
+        path = resolve_path(raw)
+        if not os.path.isfile(path):
+            return _tool_fail(report, f"sqlite {raw}", f"Database not found: {raw}")
+        max_rows = _clamp_int(args.get("max_rows"), 100, 1, 1000)
+        row_count = 0
+        try:
+            uri = "file:" + quote(os.path.abspath(path)) + "?mode=ro"
+            conn = sqlite3.connect(uri, uri=True, timeout=5)
+            try:
+                cursor = conn.execute(query)
+                if cursor.description is None:
+                    result = "Query executed."
+                else:
+                    columns = [col[0] for col in cursor.description]
+                    rows = cursor.fetchmany(max_rows + 1)
+                    more = len(rows) > max_rows
+                    rows = rows[:max_rows]
+                    row_count = len(rows)
+                    result_lines = [" | ".join(str(c) for c in columns)]
+                    for row in rows:
+                        cells = []
+                        for value in row:
+                            if value is None:
+                                cell = "NULL"
+                            elif isinstance(value, bytes):
+                                cell = value.hex()
+                            else:
+                                cell = str(value)
+                            cell = cell.replace("\n", "\\n").replace("\r", "")
+                            if len(cell) > 200:
+                                cell = cell[:199] + "\u2026"
+                            cells.append(cell)
+                        result_lines.append(" | ".join(cells))
+                    if more:
+                        result_lines.append(f"... (stopped at {max_rows} rows)")
+                    result = "\n".join(result_lines)
+            finally:
+                conn.close()
+        except sqlite3.Error as exc:
+            return _tool_fail(report, f"sqlite {raw}", f"SQLite error: {exc}")
+        except Exception as exc:
+            return _tool_fail(report, f"sqlite {raw}", f"Query failed: {exc}")
+        suffix = f" \u00b7 {row_count} row(s)" if row_count else ""
+        report(True, f"sqlite {raw}{suffix}")
+        if on_output is not None:
+            preview(result)
+        return result
+
+    return _tool_fail(report, name or "tool", f"Unknown tool: {name}")
+
+
+# ---------------------------------------------------------------------------
+# Context accounting and compaction
+# ---------------------------------------------------------------------------
+
+
+def estimate_tokens(text: str) -> int:
+    return max(1, int(len(text) / CHARS_PER_TOKEN))
+
+
+def set_usage(used: int) -> None:
+    STATE["tokens"] = max(0, used)
+    STATE["context"] = max(
+        0, min(100, 100 - round(STATE["tokens"] * 100 / STATE["limit"]))
+    )
+
+
+def message_text(item: dict) -> str:
+    content = item.get("content")
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        parts = []
+        for part in content:
+            if isinstance(part, dict):
+                value = part.get("text", part.get("content", ""))
+                if isinstance(value, str):
+                    parts.append(value)
+        return "".join(parts)
+    return ""
+
+
+def clip_text(text: str, limit: int) -> str:
+    if len(text) <= limit:
+        return text
+    head = max(1, limit * 3 // 5)
+    tail = limit - head
+    marker = f"\n...[truncated {len(text) - limit} chars]...\n"
+    return text[:head] + marker + (text[-tail:] if tail > 0 else "")
+
+
+def render_item(item: dict, clip: int = 2000) -> str:
+    kind = item.get("type")
+    if kind == "message":
+        role = str(item.get("role") or "user").upper()
+        text = message_text(item).strip()
+        return f"{role}: {clip_text(text, clip)}" if text else ""
+    if kind == "function_call":
+        args = item.get("arguments")
+        args = args if isinstance(args, str) else json.dumps(args or {})
+        return f"ASSISTANT TOOL CALL {item.get('name') or 'tool'}: {clip_text(args, clip)}"
+    if kind == "function_call_output":
+        out = item.get("output")
+        out = out if isinstance(out, str) else json.dumps(out or "")
+        return f"TOOL OUTPUT: {clip_text(out, clip)}"
+    return ""
+
+
+def render_transcript(items: list[dict], max_chars: int) -> str:
+    text = "\n\n".join(part for part in (render_item(i) for i in items) if part)
+    if len(text) <= max_chars:
+        return text
+    head = max_chars // 4
+    tail = max_chars - head
+    omitted = len(text) - max_chars
+    return (
+        text[:head]
+        + f"\n\n...[middle of transcript omitted ({omitted} chars)]...\n\n"
+        + text[-tail:]
+    )
+
+
+def is_user_message(item: dict) -> bool:
+    return item.get("type") == "message" and (item.get("role") or "user") == "user"
+
+
+def build_payload(history: list[dict], model: str) -> dict:
+    return {
+        "model": model,
+        "instructions": SYSTEM.format(cwd=STATE["cwd"]),
+        "input": history,
+        "tools": TOOLS,
+        "tool_choice": "auto",
+        "stream": True,
+    }
+
+
+def prompt_tokens(history: list[dict], model: str) -> int:
+    return estimate_tokens(json.dumps(build_payload(history, model)))
+
+
+def refresh_context(history: list[dict], model: str) -> None:
+    set_usage(prompt_tokens(history, model))
+
+
+def find_split(history: list[dict]) -> int:
+    """Index where the kept tail starts: the most recent turns within budget."""
+    keep_tokens = max(500, int(STATE["limit"] * STATE["keep_recent"]))
+    used = 0
+    idx = len(history)
+    while idx > 0 and used < keep_tokens:
+        idx -= 1
+        used += estimate_tokens(render_item(history[idx], clip=100000))
+    # Start the tail on a user message so no turn is split from its tool calls.
+    candidate = None
+    for j in range(idx, len(history)):
+        if is_user_message(history[j]):
+            candidate = j
+            break
+    if candidate is None:
+        for j in range(idx - 1, -1, -1):
+            if is_user_message(history[j]):
+                candidate = j
+                break
+    if candidate is None:
+        return idx
+    if candidate == 0:
+        # Everything fits the keep budget, but we still need to shrink it:
+        # keep only the latest turn and summarise everything before it.
+        for j in range(len(history) - 1, 0, -1):
+            if is_user_message(history[j]):
+                return j
+    return candidate
+
+
+def raw_request(base: str, payload: dict) -> dict:
+    """POST a non-streaming Responses request and return the parsed response."""
+    host, port = parse_base(base)
+    conn = http.client.HTTPConnection(host, port, timeout=900)
+    try:
+        conn.request(
+            "POST",
+            "/v1/responses",
+            json.dumps(payload),
+            {"Content-Type": "application/json", "Accept": "application/json"},
+        )
+        response = conn.getresponse()
+        body = response.read().decode(errors="replace")
+    finally:
+        conn.close()
+    if response.status != 200:
+        raise RuntimeError(f"proxy returned {response.status}: {body[:400]}")
+    try:
+        return json.loads(body) if body else {}
+    except json.JSONDecodeError as exc:
+        raise RuntimeError(f"proxy returned invalid JSON: {exc}") from exc
+
+
+def response_text(response: dict) -> str:
+    parts = []
+    for item in response.get("output") or []:
+        if not isinstance(item, dict) or item.get("type") != "message":
+            continue
+        for part in item.get("content") or []:
+            if isinstance(part, dict) and isinstance(part.get("text"), str):
+                parts.append(part["text"])
+    return "".join(parts)
+
+
+def compact(
+    base: str, history: list[dict], model: str, extra: str = "", notify=None
+) -> bool:
+    """Summarise the older part of history into one developer message, in place."""
+    report = notify or (lambda ok, detail: result_line(bool(ok), detail))
+    split = find_split(history)
+    if split <= 0:
+        report(False, "nothing to compact yet")
+        return False
+
+    dropped = list(history[:split])
+    budget = max(20000, int(STATE["limit"] * 0.3 * CHARS_PER_TOKEN))
+    transcript = render_transcript(dropped, budget)
+    focus = f"\n\nThe user asked to focus on: {extra.strip()}" if extra.strip() else ""
+    prompt = (
+        "Summarise this conversation so the agent can continue without it."
+        f"{focus}\n\n--- conversation ---\n{transcript}\n--- end conversation ---"
+    )
+    payload = {
+        "model": model,
+        "instructions": COMPACT_SYSTEM,
+        "input": [
+            {
+                "type": "message",
+                "role": "user",
+                "content": [{"type": "input_text", "text": prompt}],
+            }
+        ],
+        "max_output_tokens": 4000,
+        "stream": False,
+    }
+    try:
+        summary = response_text(raw_request(base, payload)).strip()
+    except Exception as exc:
+        report(False, f"compaction failed: {exc}")
+        return False
+    if not summary:
+        report(False, "compaction failed: empty summary")
+        return False
+
+    summary = clip_text(summary, 24000)
+    dropped_tokens = estimate_tokens(json.dumps(dropped))
+    summary_tokens = estimate_tokens(summary)
+    if summary_tokens >= dropped_tokens:
+        report(
+            False,
+            f"skipped: summary ({summary_tokens:,} tokens) is not smaller than"
+            f" the {dropped_tokens:,} tokens it would replace",
+        )
+        return False
+
+    history[:] = [
+        {
+            "type": "message",
+            "role": "developer",
+            "content": [
+                {
+                    "type": "input_text",
+                    "text": "Conversation summary (earlier messages were compacted):\n\n"
+                    + summary,
+                }
+            ],
+        }
+    ] + history[split:]
+    STATE["compactions"] += 1
+    refresh_context(history, model)
+    STATE["compact_after"] = STATE["tokens"]
+    report(
+        True,
+        "compacted "
+        f"{len(dropped)} items \u00b7 {dropped_tokens:,}"
+        f" \u2192 {summary_tokens:,} tokens",
+    )
+    return True
+
+
+def maybe_compact(
+    base: str, history: list[dict], model: str, notify=None
+) -> bool:
+    """Compact automatically once the prompt approaches the context limit."""
+    if len(history) < 6:
+        return False
+    used = max(STATE.get("tokens", 0), prompt_tokens(history, model))
+    threshold = STATE["limit"] * STATE["compact_at"]
+    if used < threshold:
+        return False
+    after = STATE.get("compact_after", 0)
+    if after >= threshold and used < after * 1.25:
+        # The last compaction could not get below the threshold because fixed
+        # prompt overhead dominates; only retry once history has grown again.
+        return False
+    split = find_split(history)
+    if split <= 0:
+        return False
+    dropped = estimate_tokens(json.dumps(history[:split]))
+    if dropped < max(1000, int(STATE["limit"] * 0.02)):
+        return False
+    pct = round(used * 100 / STATE["limit"])
+    if notify is not None:
+        notify(None, f"context {pct}% \u00b7 compacting conversation")
+    else:
+        sys.stdout.write(
+            f"\n{DIM}  \u258e context {pct}% \u00b7 compacting conversation{RESET}\n"
+        )
+        sys.stdout.flush()
+    return compact(base, history, model, notify=notify)
+
+
+# ---------------------------------------------------------------------------
+# Proxy startup and HTTP
+# ---------------------------------------------------------------------------
+
+
+def fetch_models(base: str) -> list[str]:
+    try:
+        with urllib.request.urlopen(base.rstrip("/") + "/models", timeout=10) as r:
+            data = json.load(r)
+            return [m["id"] for m in data.get("data", [])]
+    except Exception:
+        return []
+
+
+def parse_base(base: str) -> tuple[str, str]:
+    raw = base.rstrip("/")
+    if raw.endswith("/v1"):
+        raw = raw[:-3]
+    u = urlparse(raw)
+    return u.hostname or "127.0.0.1", str(u.port or 80)
+
+
+def find_proxy_bin() -> str | None:
+    candidates = [
+        os.environ.get("PUTER_PROXY_BIN"),
+        os.path.join(os.path.dirname(os.path.realpath(__file__)), "puter-proxy"),
+        os.path.expanduser("~/.local/bin/puter-proxy"),
+        shutil.which("puter-proxy"),
+    ]
+    for path in candidates:
+        if path and os.path.isfile(path) and os.access(path, os.X_OK):
+            return path
+    return None
+
+
+def proxy_log_tail(lines: int = 6) -> list[str]:
+    try:
+        with open(PROXY_LOG, "rb") as f:
+            f.seek(0, os.SEEK_END)
+            size = f.tell()
+            f.seek(max(0, size - 4000))
+            text = f.read().decode(errors="replace").strip()
+        return text.splitlines()[-lines:]
+    except Exception:
+        return []
+
+
+def start_proxy(base: str) -> bool:
+    """Start puter-proxy detached and wait until it answers. Local bases only."""
+    host, port = parse_base(base)
+    if host not in LOCAL_HOSTS:
+        return False
+    binary = find_proxy_bin()
+    if not binary:
+        return False
+    sys.stdout.write(f"{DIM}  \u258e starting puter proxy on 127.0.0.1:{port}{RESET}\n")
+    sys.stdout.flush()
+
+    env = dict(os.environ)
+    env["PUTER_PROXY_PORT"] = port
+    try:
+        log = open(PROXY_LOG, "ab")
+    except OSError:
+        log = None
+    try:
+        proc = subprocess.Popen(
+            [binary],
+            stdin=subprocess.DEVNULL,
+            stdout=log if log else subprocess.DEVNULL,
+            stderr=subprocess.STDOUT,
+            start_new_session=True,
+            env=env,
+        )
+    except OSError as exc:
+        sys.stdout.write(f"{RED}  \u258e could not start {binary}: {exc}{RESET}\n")
+        return False
+    finally:
+        if log:
+            log.close()
+
+    deadline = time.monotonic() + 15
+    while time.monotonic() < deadline:
+        if fetch_models(base):
+            result_line(True, "proxy ready")
+            return True
+        if proc.poll() is not None:
+            break
+        time.sleep(0.25)
+
+    result_line(False, f"proxy did not start (log: {PROXY_LOG})")
+    for line in proxy_log_tail():
+        sys.stdout.write(f"{DIM}{line}{RESET}\n")
+    return False
+
+
+def ensure_proxy(base: str) -> list[str]:
+    """Return the model list, starting the local proxy first if it is down."""
+    models = fetch_models(base)
+    if models:
+        return models
+    start_proxy(base)
+    return fetch_models(base)
+
+
+def stream_request(base: str, payload: dict, cancel_event=None):
+    host, port = parse_base(base)
+    conn = http.client.HTTPConnection(host, port, timeout=900)
+    try:
+        conn.request(
+            "POST",
+            "/v1/responses",
+            json.dumps(payload),
+            {"Content-Type": "application/json", "Accept": "text/event-stream"},
+        )
+        response = conn.getresponse()
+        if response.status != 200:
+            body = response.read().decode(errors="replace")
+            raise RuntimeError(f"proxy returned {response.status}: {body[:400]}")
+        if cancel_event is None:
+            for raw in response:
+                line = raw.decode(errors="replace").strip()
+                if not line.startswith("data:"):
+                    continue
+                data = line[5:].strip()
+                if not data or data == "[DONE]":
+                    continue
+                try:
+                    yield json.loads(data)
+                except json.JSONDecodeError:
+                    continue
+            return
+        # Cancellation-aware read: a reader thread consumes the SSE stream and
+        # feeds parsed events to a queue while we poll for Esc.  (Do NOT read the
+        # response socket with a short timeout: after one recv timeout Python's
+        # http.client reader is poisoned and raises "cannot read from timed out
+        # object", which broke turns whenever the model paused for >0.25s.)
+        events: queue.Queue = queue.Queue()
+        done = object()
+
+        def reader():
+            try:
+                for raw in response:
+                    line = raw.decode(errors="replace").strip()
+                    if not line.startswith("data:"):
+                        continue
+                    data = line[5:].strip()
+                    if not data or data == "[DONE]":
+                        continue
+                    try:
+                        events.put(json.loads(data))
+                    except json.JSONDecodeError:
+                        continue
+            except Exception as exc:
+                events.put(exc)
+            finally:
+                events.put(done)
+
+        thread = threading.Thread(target=reader, daemon=True)
+        thread.start()
+        try:
+            while True:
+                if cancel_event.is_set():
+                    return
+                try:
+                    item = events.get(timeout=0.1)
+                except queue.Empty:
+                    continue
+                if item is done:
+                    return
+                if isinstance(item, Exception):
+                    raise item
+                yield item
+        finally:
+            if thread.is_alive():
+                # Wake the blocked reader so it can exit promptly on cancel.
+                # conn.sock can already be detached for non-keep-alive replies,
+                # so fall back to the socket behind the response's file object.
+                sock = conn.sock
+                if sock is None:
+                    try:
+                        sock = response.fp.raw._sock
+                    except Exception:
+                        sock = None
+                if sock is not None:
+                    try:
+                        sock.shutdown(socket.SHUT_RDWR)
+                    except OSError:
+                        pass
+                thread.join(timeout=0.5)
+                try:
+                    response.close()
+                except Exception:
+                    pass
+    finally:
+        conn.close()
+
+
+_CALL_COUNTER = itertools.count(1)
+
+
+def _next_call_id() -> str:
+    return f"call_txt_{next(_CALL_COUNTER)}"
+
+
+def _make_call_item(name: str, args_obj, error: str | None = None) -> dict:
+    call_id = _next_call_id()
+    arguments = (
+        json.dumps(args_obj, ensure_ascii=False) if isinstance(args_obj, dict) else "{}"
+    )
+    item = {
+        "type": "function_call",
+        "id": "fc_" + call_id,
+        "call_id": call_id,
+        "name": name,
+        "arguments": arguments,
+    }
+    if error:
+        item["_parse_error"] = error
+    return item
+
+
+def _strip_code_fence(text: str) -> str:
+    s = text.strip()
+    if s.startswith("```"):
+        s = re.sub(r"^```[A-Za-z0-9_+-]*[ \t]*\r?\n?", "", s, count=1)
+        s = s.strip()
+        if s.endswith("```"):
+            s = s[:-3].rstrip()
+    return s.strip()
+
+
+def _lenient_tool_args(tool: str, raw: str):
+    s = _strip_code_fence(raw)
+    if not s:
+        return {}, None
+    first_line = s.splitlines()[0].strip().strip("`\"' ")
+    if tool == "shell":
+        return {"command": s.strip()}, None
+    if tool in (
+        "read_file",
+        "list_dir",
+        "tree",
+        "make_dir",
+        "delete_path",
+        "file_info",
+        "git_status",
+    ):
+        return {"path": first_line}, None
+    if tool == "glob":
+        return {"pattern": first_line}, None
+    if tool == "write_file":
+        path = None
+        for line in s.splitlines():
+            match = re.match(r"^\s*(?:path|file)\s*[:=]\s*(.+?)\s*$", line, re.I)
+            if match:
+                path = match.group(1).strip().strip("`\"' ")
+                break
+        fence = re.search(r"```[^\n]*\n(.*?)```", s, re.S)
+        content = fence.group(1) if fence else None
+        if path is None and fence:
+            head = s[: fence.start()].strip().splitlines()
+            if head:
+                candidate = head[0].strip().strip("`\"' ")
+                if candidate and not candidate.startswith("{"):
+                    path = candidate
+        if content is None:
+            lines = s.splitlines()
+            if path:
+                for index, line in enumerate(lines):
+                    if re.match(r"^\s*(?:path|file)\s*[:=]", line, re.I):
+                        content = "\n".join(lines[index + 1 :])
+                        break
+            if content is None:
+                content = s
+            if content.startswith("\n"):
+                content = content[1:]
+        if path and content is not None:
+            return {"path": path, "content": content}, None
+        return None, "could not find a path and content"
+    return None, None
+
+
+def _parse_tool_args(tool: str, raw: str):
+    original = re.sub(r"\s*<\|/[^|>]*\|?>?\s*$", "", raw).strip()
+    if not original:
+        return {}, None
+    candidates = [original]
+    stripped = _strip_code_fence(original)
+    if stripped != original:
+        candidates.append(stripped)
+    json_error = None
+    for candidate in candidates:
+        if candidate.startswith(("{", "[")):
+            try:
+                obj = json.loads(candidate)
+            except json.JSONDecodeError as exc:
+                json_error = f"invalid JSON: {exc.msg}"
+                continue
+            if isinstance(obj, dict):
+                return obj, None
+            return None, "arguments must be a JSON object"
+    if json_error is not None and (
+        original.startswith(("{", "[")) or stripped.startswith(("{", "["))
+    ):
+        return None, json_error
+    parsed, err = _lenient_tool_args(tool, original)
+    if parsed is not None:
+        return parsed, None
+    return None, err or json_error or "invalid arguments"
+
+
+def _could_be_token_prefix(inner: str) -> bool:
+    if len(inner) > 48:
+        return False
+    if "|" in inner:
+        if not inner.endswith("|") or inner.count("|") != 1:
+            return False
+        inner = inner[:-1]
+    return all(ch.isalnum() or ch in "_- /" for ch in inner)
+
+
+class TextToolParser:
+    """Incrementally extract <|tool|>...<|/tool|> calls from streamed text."""
+
+    def __init__(self):
+        self.state = "text"
+        self.pending = ""
+        self.tool = ""
+        self.close_names: set[str] = set()
+
+    def feed(self, text: str) -> list[tuple]:
+        if text:
+            self.pending += text
+        return self._drain(final=False)
+
+    def finish(self) -> list[tuple]:
+        return self._drain(final=True)
+
+    def _drain(self, final: bool) -> list[tuple]:
+        events: list[tuple] = []
+        while True:
+            if self.state == "text":
+                if not self.pending:
+                    break
+                index = self.pending.find("<|")
+                if index == -1:
+                    hold = 1 if (not final and self.pending.endswith("<")) else 0
+                    cut = len(self.pending) - hold if hold else len(self.pending)
+                    if cut > 0:
+                        events.append(("text", self.pending[:cut]))
+                    self.pending = self.pending[cut:]
+                    break
+                if index > 0:
+                    events.append(("text", self.pending[:index]))
+                    self.pending = self.pending[index:]
+                    continue
+                end = self.pending.find("|>", 2)
+                if end == -1:
+                    inner = self.pending[2:]
+                    if not final and _could_be_token_prefix(inner):
+                        break
+                    events.append(("text", "<"))
+                    self.pending = self.pending[1:]
+                    continue
+                inner = self.pending[2:end].strip()
+                raw_token = self.pending[: end + 2]
+                self.pending = self.pending[end + 2 :]
+                if inner.startswith("/"):
+                    continue
+                canonical = normalize_tool_token(inner)
+                if canonical is None:
+                    events.append(("text", raw_token))
+                    continue
+                events.append(("prepare", canonical))
+                self.state = "args"
+                self.tool = canonical
+                self.close_names = {
+                    inner.strip().lower(),
+                    canonical,
+                    canonical.replace("_", "-"),
+                }
+                continue
+
+            # args state
+            stripped = self.pending.lstrip()
+            if stripped.startswith(("{", "[")):
+                decoded = None
+                end_pos = 0
+                ok = False
+                try:
+                    decoded, end_pos = json.JSONDecoder().raw_decode(stripped)
+                    ok = True
+                except json.JSONDecodeError:
+                    ok = False
+                if ok:
+                    if isinstance(decoded, dict):
+                        item = _make_call_item(self.tool, decoded)
+                    else:
+                        item = _make_call_item(
+                            self.tool, None, "arguments must be a JSON object"
+                        )
+                    events.append(("call", item))
+                    self.pending = stripped[end_pos:]
+                    self.state = "text"
+                    self.tool = ""
+                    continue
+                if final:
+                    self._finish_args(events, self.pending)
+                    self.pending = ""
+                    self.state = "text"
+                    self.tool = ""
+                    continue
+                break
+            if final:
+                self._finish_args(events, self.pending)
+                self.pending = ""
+                self.state = "text"
+                self.tool = ""
+                continue
+            # non-JSON / fenced arguments: wait for a matching closing token
+            matches = list(
+                re.finditer(r"<\|/\s*([A-Za-z0-9_\- ]*)\s*\|>", self.pending)
+            )
+            done = False
+            for match in matches:
+                close_name = match.group(1).strip().lower()
+                if close_name:
+                    canonical_close = normalize_tool_token(close_name)
+                    if (
+                        close_name not in self.close_names
+                        and canonical_close != self.tool
+                    ):
+                        continue
+                raw_args = self.pending[: match.start()]
+                args_obj, error = _parse_tool_args(self.tool, raw_args)
+                if error is not None:
+                    continue
+                item = _make_call_item(self.tool, args_obj)
+                events.append(("call", item))
+                self.pending = self.pending[match.end() :]
+                self.state = "text"
+                self.tool = ""
+                done = True
+                break
+            if done:
+                continue
+            break
+        return events
+
+    def _finish_args(self, events: list[tuple], raw_args: str) -> None:
+        args_obj, error = _parse_tool_args(self.tool, raw_args)
+        if args_obj is not None and error is None:
+            item = _make_call_item(self.tool, args_obj)
+        else:
+            item = _make_call_item(self.tool, None, error or "invalid arguments")
+        events.append(("call", item))
+
+
+def stream_turn(base: str, payload: dict, cancel_event=None):
+    """Yield normalized events from an SSE turn, including inline tool tokens."""
+    parser = TextToolParser()
+    delta_ids: set[str] = set()
+    saw_delta = False
+    reasoning_seen = False
+
+    def convert(raw_events):
+        for ev in raw_events:
+            if ev[0] == "text":
+                yield ("text", ev[1])
+            elif ev[0] == "prepare":
+                yield ("preparing", ev[1])
+            elif ev[0] == "call":
+                yield ("call", ev[1])
+
+    for event in stream_request(base, payload, cancel_event=cancel_event):
+        kind = event.get("type")
+        if kind == "response.output_text.delta":
+            delta = event.get("delta") or ""
+            if delta:
+                saw_delta = True
+                item_id = event.get("item_id")
+                if item_id:
+                    delta_ids.add(str(item_id))
+                yield from convert(parser.feed(delta))
+        elif kind in (
+            "response.reasoning_summary_text.delta",
+            "response.reasoning_text.delta",
+        ):
+            delta = event.get("delta") or ""
+            if delta:
+                reasoning_seen = True
+                yield ("reasoning", delta)
+        elif kind == "response.output_item.done":
+            item = event.get("item") or {}
+            itype = item.get("type")
+            if itype == "reasoning":
+                if not reasoning_seen:
+                    summary = "".join(
+                        part.get("text", "")
+                        for part in item.get("summary") or []
+                        if isinstance(part, dict)
+                    )
+                    if summary:
+                        yield ("reasoning", summary)
+                yield ("reasoning_end",)
+                reasoning_seen = False
+            elif itype == "function_call":
+                name = canonical_tool(str(item.get("name") or ""))
+                args = item.get("arguments")
+                if not isinstance(args, str):
+                    args = json.dumps(args if args is not None else {})
+                call_id = str(
+                    item.get("call_id") or item.get("id") or _next_call_id()
+                )
+                yield (
+                    "call",
+                    {
+                        "type": "function_call",
+                        "id": "fc_" + call_id,
+                        "call_id": call_id,
+                        "name": name,
+                        "arguments": args,
+                    },
+                )
+            elif itype == "message":
+                text = "".join(
+                    part.get("text", "")
+                    for part in item.get("content") or []
+                    if isinstance(part, dict)
+                )
+                item_id = str(item.get("id") or "")
+                already_streamed = (
+                    item_id in delta_ids if (item_id and delta_ids) else saw_delta
+                )
+                if text and not already_streamed:
+                    yield from convert(parser.feed(text))
+        elif kind == "response.completed":
+            usage = (event.get("response") or {}).get("usage") or {}
+            used = int(usage.get("input_tokens") or 0)
+            if used:
+                yield ("usage", used)
+    yield from convert(parser.finish())
+
+
+# ---------------------------------------------------------------------------
+# Agent turn loop
+# ---------------------------------------------------------------------------
+
+
+def run_turn(base: str, history: list[dict], prompt_text: str, model: str) -> None:
+    user_item = {
+        "type": "message",
+        "role": "user",
+        "content": [{"type": "input_text", "text": prompt_text}],
+    }
+    history.append(user_item)
+    while True:
+        maybe_compact(base, history, model)
+        payload = build_payload(history, model)
+        calls: list[dict] = []
+        streamed: list[str] = []
+        prepared: list[str] = []
+        thinking = Thinking()
+        line_open = False
+        thinking.start_waiting()
+        try:
+            for kind, *data in stream_turn(base, payload):
+                thinking.stop_waiting()
+                if kind == "text":
+                    thinking.finish()
+                    delta = data[0]
+                    if delta:
+                        sys.stdout.write(delta)
+                        sys.stdout.flush()
+                        streamed.append(delta)
+                        line_open = not delta.endswith("\n")
+                elif kind == "reasoning":
+                    thinking.write(data[0])
+                elif kind == "reasoning_end":
+                    thinking.finish()
+                elif kind == "preparing":
+                    thinking.finish()
+                    name = data[0]
+                    if line_open:
+                        sys.stdout.write("\n")
+                        line_open = False
+                    tool_prompt(name, "")
+                    prepared.append(canonical_tool(name))
+                elif kind == "call":
+                    calls.append(data[0])
+                elif kind == "usage":
+                    if data[0]:
+                        set_usage(data[0])
+        except KeyboardInterrupt:
+            thinking.finish()
+            _recover_interrupted(history, user_item, [], streamed)
+            sys.stdout.write("\n")
+            refresh_context(history, model)
+            return
+        except Exception as exc:
+            thinking.finish()
+            _recover_interrupted(history, user_item, [], streamed)
+            sys.stdout.write(f"\n{RED}  error: {exc}{RESET}\n")
+            refresh_context(history, model)
+            return
+
+        thinking.finish()
+        if line_open:
+            sys.stdout.write("\n")
+        visible = "".join(streamed)
+        assistant_items: list[dict] = []
+        if visible:
+            assistant_items.append(
+                {
+                    "type": "message",
+                    "role": "assistant",
+                    "content": [{"type": "output_text", "text": visible}],
+                }
+            )
+        assistant_items.extend(calls)
+        _commit_assistant_items(history, assistant_items)
+        if not calls:
+            refresh_context(history, model)
+            return
+        for index, item in enumerate(calls):
+            name = item.get("name", "tool")
+            try:
+                args = json.loads(item.get("arguments") or "{}")
+            except json.JSONDecodeError:
+                args = {}
+            if not isinstance(args, dict):
+                args = {}
+            parse_error = item.get("_parse_error")
+            canonical = canonical_tool(name)
+            if prepared and prepared[0] == canonical:
+                prepared.pop(0)
+            else:
+                tool_prompt(
+                    name,
+                    _tool_detail(args) if not parse_error else "(invalid arguments)",
+                )
+            interrupted = False
+            if parse_error:
+                output = (
+                    f"Invalid arguments for {name}: {parse_error}."
+                    " Expected a JSON object matching the tool schema."
+                )
+                result_line(False, "invalid arguments")
+            else:
+                try:
+                    output = run_tool(name, args)
+                except KeyboardInterrupt:
+                    output = "Command interrupted by user."
+                    interrupted = True
+            history.append(
+                {
+                    "type": "function_call_output",
+                    "call_id": item.get("call_id"),
+                    "output": output,
+                }
+            )
+            if interrupted:
+                for rest_item in calls[index + 1 :]:
+                    history.append(
+                        {
+                            "type": "function_call_output",
+                            "call_id": rest_item.get("call_id"),
+                            "output": "Tool call cancelled by user.",
+                        }
+                    )
+                sys.stdout.write("\n")
+                refresh_context(history, model)
+                return
+        refresh_context(history, model)
+
+
+def _recover_interrupted(
+    history: list[dict],
+    user_item: dict,
+    assistant_items: list[dict],
+    streamed: list[str],
+) -> None:
+    """Keep partial answers on interrupt/error; drop an unanswered prompt."""
+    partial = "".join(streamed)
+    if partial.strip():
+        history.append(
+            {
+                "type": "message",
+                "role": "assistant",
+                "content": [{"type": "output_text", "text": partial}],
+            }
+        )
+    elif not assistant_items and history and history[-1] is user_item:
+        history.pop()
+
+
+class TurnCancelled(Exception):
+    """Raised inside the event-based turn runner when the user cancels."""
+
+
+def _commit_assistant_items(history: list[dict], assistant_items: list[dict]) -> None:
+    for item in assistant_items:
+        if item.get("type") == "function_call":
+            history.append(
+                {
+                    "type": "function_call",
+                    "call_id": item.get("call_id"),
+                    "name": item.get("name"),
+                    "arguments": item.get("arguments", "{}"),
+                }
+            )
+        else:
+            history.append(item)
+
+
+def _recover_event_turn(
+    history: list[dict],
+    user_item: dict,
+    assistant_items: list[dict],
+    streamed: list[str],
+) -> None:
+    committed = bool(assistant_items)
+    if assistant_items:
+        _commit_assistant_items(history, assistant_items)
+    partial = "".join(streamed)
+    if partial.strip() and not committed:
+        history.append(
+            {
+                "type": "message",
+                "role": "assistant",
+                "content": [{"type": "output_text", "text": partial}],
+            }
+        )
+    elif not committed and history and history[-1] is user_item:
+        history.pop()
+
+
+def run_turn_events(
+    base: str,
+    history: list[dict],
+    prompt_text: str,
+    model: str,
+    emit,
+    approval_fn,
+    cancel_event,
+) -> None:
+    """Event-emitting agent turn used by the full-screen TUI worker."""
+    user_item = {
+        "type": "message",
+        "role": "user",
+        "content": [{"type": "input_text", "text": prompt_text}],
+    }
+    history.append(user_item)
+
+    def notify(ok, detail):
+        emit(("info", ok, detail))
+
+    while True:
+        if cancel_event.is_set():
+            _recover_event_turn(history, user_item, [], [])
+            emit(("reasoning_end",))
+            emit(("cancelled",))
+            refresh_context(history, model)
+            return
+        maybe_compact(base, history, model, notify=notify)
+        emit(("thinking_start",))
+        payload = build_payload(history, model)
+        calls: list[dict] = []
+        streamed: list[str] = []
+        try:
+            for kind, *data in stream_turn(base, payload, cancel_event=cancel_event):
+                if cancel_event.is_set():
+                    raise TurnCancelled()
+                if kind == "text":
+                    delta = data[0]
+                    if delta:
+                        emit(("text_delta", delta))
+                        streamed.append(delta)
+                elif kind == "reasoning":
+                    emit(("reasoning_delta", data[0]))
+                elif kind == "reasoning_end":
+                    emit(("reasoning_end",))
+                elif kind == "preparing":
+                    emit(("preparing", data[0]))
+                elif kind == "call":
+                    calls.append(data[0])
+                elif kind == "usage":
+                    if data[0]:
+                        set_usage(data[0])
+            if cancel_event.is_set():
+                raise TurnCancelled()
+        except TurnCancelled:
+            emit(("reasoning_end",))
+            _recover_event_turn(history, user_item, [], streamed)
+            emit(("cancelled",))
+            refresh_context(history, model)
+            return
+        except Exception as exc:
+            emit(("reasoning_end",))
+            _recover_event_turn(history, user_item, [], streamed)
+            emit(("error", str(exc)))
+            refresh_context(history, model)
+            return
+
+        emit(("reasoning_end",))
+        visible = "".join(streamed)
+        assistant_items: list[dict] = []
+        if visible:
+            assistant_items.append(
+                {
+                    "type": "message",
+                    "role": "assistant",
+                    "content": [{"type": "output_text", "text": visible}],
+                }
+            )
+        assistant_items.extend(calls)
+        _commit_assistant_items(history, assistant_items)
+        if not calls:
+            refresh_context(history, model)
+            return
+
+        cancelled = False
+        for index, item in enumerate(calls):
+            if cancel_event.is_set():
+                cancelled = True
+                for rest_item in calls[index:]:
+                    history.append(
+                        {
+                            "type": "function_call_output",
+                            "call_id": rest_item.get("call_id"),
+                            "output": "Tool call cancelled by user.",
+                        }
+                    )
+                break
+            name = item.get("name", "")
+            try:
+                args = json.loads(item.get("arguments") or "{}")
+            except json.JSONDecodeError:
+                args = {}
+            if not isinstance(args, dict):
+                args = {}
+            parse_error = item.get("_parse_error")
+            detail = _tool_detail(args) if not parse_error else "(invalid arguments)"
+            emit(("tool_start", name, detail))
+            if parse_error:
+                output = (
+                    f"Invalid arguments for {name}: {parse_error}."
+                    " Expected a JSON object matching the tool schema."
+                )
+                emit(("tool_result", False, "invalid arguments"))
+            else:
+                try:
+                    output = run_tool(
+                        name,
+                        args,
+                        approval_fn=approval_fn,
+                        on_result=lambda ok, detail: emit(
+                            ("tool_result", ok, detail)
+                        ),
+                        on_output=lambda text: emit(("tool_output", text)),
+                        cancel_event=cancel_event,
+                    )
+                except KeyboardInterrupt:
+                    output = "Command interrupted by user."
+                    emit(("tool_result", False, "interrupted"))
+            history.append(
+                {
+                    "type": "function_call_output",
+                    "call_id": item.get("call_id"),
+                    "output": output,
+                }
+            )
+            if cancel_event.is_set():
+                cancelled = True
+                for rest_item in calls[index + 1 :]:
+                    history.append(
+                        {
+                            "type": "function_call_output",
+                            "call_id": rest_item.get("call_id"),
+                            "output": "Tool call cancelled by user.",
+                        }
+                    )
+                break
+        if cancelled:
+            emit(("cancelled",))
+            refresh_context(history, model)
+            return
+        refresh_context(history, model)
+
+
+def _tool_detail(args: dict) -> str:
+    if not isinstance(args, dict):
+        return ""
+    if args.get("command"):
+        return str(args.get("command"))
+    if args.get("pattern"):
+        where = args.get("path")
+        return f"{args.get('pattern')}" + (f" in {where}" if where else "")
+    if args.get("url"):
+        return str(args.get("url"))
+    if args.get("source") and args.get("destination"):
+        return f"{args.get('source')} \u2192 {args.get('destination')}"
+    if args.get("path"):
+        return str(args.get("path"))
+    if isinstance(args.get("edits"), list):
+        return f"{len(args.get('edits'))} edit(s)"
+    if isinstance(args.get("todos"), list):
+        return f"{len(args.get('todos'))} task(s)"
+    if args.get("query"):
+        return str(args.get("query"))
+    if args.get("path_a") or args.get("path_b"):
+        return f"{args.get('path_a', '')} \u2194 {args.get('path_b', '')}"
+    return ""
+
+
+# ---------------------------------------------------------------------------
+# Entry point
+# ---------------------------------------------------------------------------
+
+
+HELP_LINES = (
+    "/exit /quit /clear /new [title] /sessions /resume [id|title]",
+    "/rename <title> /delete <id> /compact [focus] /context",
+    "/thinking [on|off] /model [name] /yes /help",
+)
+
+
+def prepare(args):
+    """Resolve config, ensure the proxy, and restore any requested session."""
+    cfg = load_config()
+    base = (
+        args.proxy
+        or os.environ.get("PUTER_PROXY_URL")
+        or cfg.get("proxy")
+        or DEFAULT_PROXY
+    )
+    STATE["cwd"] = os.path.abspath(args.dir or os.getcwd())
+    STATE["auto_yes"] = args.yes
+    STATE["limit"] = int(
+        args.context_limit
+        or os.environ.get("PUTER_CONTEXT_LIMIT")
+        or cfg.get("context_limit")
+        or DEFAULT_CONTEXT_LIMIT
+    )
+    STATE["compact_at"] = float(
+        os.environ.get("PUTER_COMPACT_AT") or cfg.get("compact_at") or 0.75
+    )
+    STATE["keep_recent"] = float(
+        os.environ.get("PUTER_COMPACT_KEEP") or cfg.get("compact_keep") or 0.2
+    )
+
+    models = ensure_proxy(base)
+    if not models:
+        print(f"{RED}Puter proxy is not reachable at {base}{RESET}")
+        if find_proxy_bin():
+            print(f"{DIM}Check the proxy log: {PROXY_LOG}{RESET}")
+        else:
+            print(f"{DIM}puter-proxy not found; set PUTER_PROXY_BIN or install it.{RESET}")
+        return None
+
+    model = args.model or cfg.get("model") or "deepseek-v4.1-flash-1017"
+    if model not in models:
+        model = models[0]
+    STATE["model"] = model
+
+    history: list[dict] = []
+    resume_error = None
+    if args.resume:
+        if not resume_session(args.resume, history, models, quiet=True):
+            resume_error = f"no session matching {args.resume!r}"
+    elif args.continue_:
+        recent = list_sessions(limit=1)
+        if recent:
+            resume_session(str(recent[0].get("id")), history, models, quiet=True)
+        else:
+            resume_error = "no saved sessions to continue"
+    return base, models, history, resume_error
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(prog="toren", description="Toren CLI")
+    parser.add_argument("-m", "--model", default=None)
+    parser.add_argument("-C", "--dir", default=None)
+    parser.add_argument("-y", "--yes", action="store_true", help="auto-approve tool actions")
+    parser.add_argument("--proxy", default=None)
+    parser.add_argument(
+        "--context-limit",
+        type=int,
+        default=None,
+        help="model context window in tokens (default: 393216, or PUTER_CONTEXT_LIMIT)",
+    )
+    parser.add_argument(
+        "-c",
+        "--continue",
+        dest="continue_",
+        action="store_true",
+        help="resume the most recent session",
+    )
+    parser.add_argument(
+        "--resume",
+        metavar="SESSION",
+        default=None,
+        help="resume a session by id or title",
+    )
+    args = parser.parse_args()
+
+    prepared = prepare(args)
+    if prepared is None:
+        return 1
+    base, models, history, resume_error = prepared
+
+    use_tui = (
+        sys.stdin.isatty()
+        and sys.stdout.isatty()
+        and os.environ.get("TOREN_PLAIN") != "1"
+    )
+    if use_tui:
+        try:
+            from toren_app import TuiApp
+        except Exception as exc:
+            print(
+                f"{DIM}Tessera TUI unavailable ({exc}); falling back to plain mode{RESET}"
+            )
+        else:
+            app = TuiApp(
+                core=sys.modules[__name__],
+                base=base,
+                models=models,
+                history=history,
+                resume_error=resume_error,
+            )
+            return app.run()
+
+    atexit.register(restore_terminal)
+    print_banner()
+    if resume_error:
+        result_line(False, resume_error)
+    prompt = Prompt()
+
+    while True:
+        try:
+            line = prompt.read("Ask Toren to do anything")
+        except (EOFError, KeyboardInterrupt):
+            sys.stdout.write("\n")
+            return 0
+        if line is None:
+            sys.stdout.write("\n")
+            return 0
+        text = line.strip()
+        if not text:
+            continue
+        if text in ("/exit", "/quit"):
+            return 0
+
+        if text == "/clear":
+            save_session(history)
+            begin_session(history)
+            print_banner()
+            continue
+        if text == "/new" or text.startswith("/new "):
+            save_session(history)
+            begin_session(history, text[len("/new"):].strip())
+            print_banner()
+            continue
+        if text == "/sessions":
+            show_sessions()
+            continue
+        if text == "/resume" or text.startswith("/resume "):
+            query = text[len("/resume"):].strip()
+            if not query:
+                show_sessions()
+            else:
+                save_session(history)
+                if resume_session(query, history, models):
+                    print_banner()
+            continue
+        if text == "/rename" or text.startswith("/rename "):
+            title = text[len("/rename"):].strip()
+            if not history:
+                print(f"{DIM}send a message before naming this session{RESET}")
+            elif not title:
+                print(f"{DIM}usage: /rename <title>{RESET}")
+            else:
+                STATE["session"]["title"] = session_title(title)
+                save_session(history)
+                result_line(True, f"renamed to {STATE['session']['title']}")
+            continue
+        if text == "/delete" or text.startswith("/delete "):
+            query = text[len("/delete"):].strip()
+            if not query:
+                print(f"{DIM}usage: /delete <id>{RESET}")
+            elif delete_session(query):
+                history.clear()
+                STATE["compactions"] = 0
+                STATE["compact_after"] = 0
+                set_usage(0)
+                print_banner()
+            continue
+        if text == "/compact" or text.startswith("/compact "):
+            if not history:
+                print(f"{DIM}nothing to compact yet{RESET}")
+            elif compact(base, history, STATE["model"], text[len("/compact"):].strip()):
+                save_session(history)
+            continue
+        if text == "/context":
+            print(
+                f"{DIM}{STATE['tokens']:,} / {STATE['limit']:,} estimated tokens"
+                f" \u00b7 {STATE['context']}% left"
+                f" \u00b7 {STATE['compactions']} compaction(s){RESET}"
+            )
+            continue
+        if text == "/thinking" or text.startswith("/thinking "):
+            parts = text.split()
+            if len(parts) > 1 and parts[1].lower() in ("on", "off"):
+                STATE["show_thinking"] = parts[1].lower() == "on"
+            else:
+                STATE["show_thinking"] = not STATE["show_thinking"]
+            print(
+                f"{DIM}thinking details: {'on' if STATE['show_thinking'] else 'off'}{RESET}"
+            )
+            continue
+        if text == "/yes":
+            STATE["auto_yes"] = True
+            continue
+        if text == "/model" or text.startswith("/model "):
+            parts = text.split()
+            if len(parts) > 1 and parts[1] in models:
+                STATE["model"] = parts[1]
+                save_session(history)
+                print(f"{DIM}model: {STATE['model']}{RESET}")
+            else:
+                print(f"{DIM}models: {', '.join(models)}{RESET}")
+            continue
+        if text == "/help":
+            for help_line in HELP_LINES:
+                print(f"{DIM}{help_line}{RESET}")
+            continue
+
+        run_turn(base, history, text, STATE["model"])
+        save_session(history)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

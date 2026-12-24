@@ -1,0 +1,45 @@
+# Secrets and local credentials — never commit these
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+token
+token.txt
+.puter/
+.credentials/
+credentials.json
+secrets.json
+
+# Local Toren state and configuration
+.config/
+config.json
+sessions/
+*.session.json
+
+# Python caches and virtual environments
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+env/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+
+# Demo recording intermediates and logs
+demo/frames/
+docs/demo-frames/
+*.log
+*.tmp
+
+# Editors and operating systems
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
+*.swp
+*~

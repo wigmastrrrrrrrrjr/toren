@@ -1,0 +1,69 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="dark">
+  <title>Toren CLI — scripted TUI demo</title>
+  <link rel="stylesheet" href="styles.css">
+</head>
+<body>
+  <div class="stage" id="stage">
+    <div class="ambient ambient-a" aria-hidden="true"></div>
+    <div class="ambient ambient-b" aria-hidden="true"></div>
+    <div class="grain" aria-hidden="true"></div>
+
+    <div class="window" id="window" role="application" aria-label="Toren CLI scripted terminal demo">
+      <div class="titlebar">
+        <div class="traffic" aria-hidden="true"><i></i><i></i><i></i></div>
+        <div class="window-title">toren — ~/projects/aurora</div>
+        <div class="window-meta">scripted demo · no API calls</div>
+      </div>
+
+      <div class="tui" id="tui">
+        <header class="topbar">
+          <div class="topbar-inner">
+            <div class="top-left" id="top-left"></div>
+            <div class="top-right" id="top-right"></div>
+          </div>
+        </header>
+
+        <main class="viewport" id="viewport">
+          <section class="welcome" id="welcome" aria-label="Welcome">
+            <div class="logo" id="logo" aria-hidden="true"></div>
+            <div class="welcome-title">
+              <span class="welcome-diamond">◆</span><span class="welcome-name">toren</span><span class="welcome-cli">cli</span>
+            </div>
+            <div class="welcome-sub">deepseek-v4.1-flash&nbsp;&nbsp;·&nbsp;&nbsp;~/projects/aurora</div>
+            <div class="tips" aria-label="Key bindings">
+              <div class="tip"><span class="tip-key">enter</span><span class="tip-desc">send message</span></div>
+              <div class="tip"><span class="tip-key">ctrl+j</span><span class="tip-desc">new line</span></div>
+              <div class="tip"><span class="tip-key">ctrl+t</span><span class="tip-desc">toggle thinking</span></div>
+              <div class="tip"><span class="tip-key">↑↓ / wheel</span><span class="tip-desc">scroll transcript</span></div>
+              <div class="tip"><span class="tip-key">/sessions</span><span class="tip-desc">browse saved chats</span></div>
+              <div class="tip"><span class="tip-key">/model</span><span class="tip-desc">switch model</span></div>
+              <div class="tip"><span class="tip-key">/help</span><span class="tip-desc">commands &amp; keys</span></div>
+              <div class="tip"><span class="tip-key">esc</span><span class="tip-desc">cancel current turn</span></div>
+            </div>
+            <div class="welcome-foot">/help for all commands and keybindings</div>
+          </section>
+
+          <div class="scroll" id="scroll">
+            <div class="transcript" id="transcript"></div>
+          </div>
+        </main>
+
+        <section class="composer-wrap">
+          <div class="composer" id="composer"></div>
+          <div class="footer" id="footer"></div>
+        </section>
+
+        <div class="overlay" id="overlay" aria-hidden="true"></div>
+      </div>
+    </div>
+  </div>
+
+  <noscript>This demo needs JavaScript. The real CLI lives in the repository root.</noscript>
+  <script src="app.js"></script>
+</body>
+</html>

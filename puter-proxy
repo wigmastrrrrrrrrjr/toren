@@ -1,0 +1,977 @@
+#!/usr/bin/env node
+// Puter -> OpenAI-compatible proxy (standalone daemon).
+//
+// Bridges Puter's driver API to the OpenAI Chat Completions and Responses
+// APIs on a local port. No credentials live in this file:
+//   - token: PUTER_TOKEN or PUTER_AUTH_TOKEN env var,
+//            else ~/.config/puter/token (chmod 600)
+//   - port:  PUTER_PROXY_PORT, default 8788, bound to 127.0.0.1
+
+import http from "node:http"
+import { readFileSync } from "node:fs"
+import { homedir } from "node:os"
+import { join } from "node:path"
+
+const PUTER_API = "https://api.puter.com/drivers/call"
+const PORT = Number(process.env.PUTER_PROXY_PORT || 8788)
+const TOKEN_FILE = join(homedir(), ".config", "puter", "token")
+const ENV_NAMES = ["PUTER_TOKEN", "PUTER_AUTH_TOKEN"]
+
+const MODELS = [
+  { id: "deepseek-flash", puterId: "deepseek:deepseek/deepseek-flash", name: "DeepSeek V4.1 Flash (Puter)" },
+  { id: "deepseek-v4-pro", puterId: "deepseek:deepseek/deepseek-v4-pro", name: "DeepSeek V4 Pro (Puter)" },
+  { id: "deepseek-v4.1-flash", puterId: "openrouter:deepseek/deepseek-v4.1-flash", name: "DeepSeek V4.1 Flash (OpenRouter via Puter)" },
+  { id: "deepseek-v4.1-flash-1017", puterId: "openrouter:deepseek/deepseek-v4.1-flash-1017", name: "DeepSeek V4.1 Flash 1017 (OpenRouter via Puter)" },
+  { id: "deepseek-v4-pro-0813", puterId: "openrouter:deepseek/deepseek-v4-pro-0813", name: "DeepSeek V4 Pro 0813 (OpenRouter via Puter)" },
+  { id: "deepseek-v3.2", puterId: "openrouter:deepseek/deepseek-v3.2", name: "DeepSeek V3.2 (OpenRouter via Puter)" },
+]
+
+const MODEL_BY_LOCAL = new Map(MODELS.map((m) => [m.id, m]))
+const MODEL_BY_PUTER = new Map(MODELS.map((m) => [m.puterId, m]))
+
+function readToken() {
+  for (const name of ENV_NAMES) {
+    const v = process.env[name]
+    if (v && v.trim()) return v.trim()
+  }
+  try {
+    return readFileSync(TOKEN_FILE, "utf8").trim()
+  } catch {
+    return undefined
+  }
+}
+
+function resolveModel(requested) {
+  if (typeof requested !== "string" || !requested.trim()) return MODELS[0].puterId
+  const raw = requested.trim()
+  return MODEL_BY_LOCAL.get(raw)?.puterId ?? MODEL_BY_PUTER.get(raw)?.puterId ?? raw
+}
+
+function json(res, code, body) {
+  const raw = JSON.stringify(body)
+  res.writeHead(code, {
+    "Content-Type": "application/json",
+    "Content-Length": Buffer.byteLength(raw),
+    "Access-Control-Allow-Origin": "*",
+  })
+  res.end(raw)
+}
+
+function readBody(req) {
+  return new Promise((resolve, reject) => {
+    let data = ""
+    req.on("data", (chunk) => {
+      data += chunk
+      if (data.length > 40 * 1024 * 1024) {
+        reject(new Error("request body too large"))
+        req.destroy()
+      }
+    })
+    req.on("end", () => resolve(data))
+    req.on("error", reject)
+  })
+}
+
+function textOf(content) {
+  if (typeof content === "string") return content
+  if (Array.isArray(content)) {
+    return content
+      .map((part) => {
+        if (typeof part === "string") return part
+        if (part && typeof part === "object") {
+          if (typeof part.text === "string") return part.text
+          if (typeof part.content === "string") return part.content
+        }
+        return ""
+      })
+      .join("")
+  }
+  if (content == null) return ""
+  if (typeof content === "object" && typeof content.text === "string") return content.text
+  return String(content)
+}
+
+// --- Chat Completions: normalise OpenCode/OpenAI messages ---------------------
+
+function normalizeMessages(messages) {
+  const out = []
+  for (const raw of messages || []) {
+    const m = raw && typeof raw === "object" ? raw : { role: "user", content: String(raw ?? "") }
+    const msg = { role: m.role || "user" }
+    const hasToolCalls = Array.isArray(m.tool_calls) && m.tool_calls.length > 0
+    if (hasToolCalls && Array.isArray(m.content)) {
+      msg.content = ""
+    } else if (typeof m.content === "string" || m.content == null) {
+      msg.content = m.content ?? ""
+    } else if (Array.isArray(m.content)) {
+      const hasNonText = m.content.some((p) => {
+        if (!p || typeof p !== "object") return false
+        return p.type && p.type !== "text" && p.type !== "input_text"
+      })
+      msg.content = hasNonText ? m.content : textOf(m.content)
+    } else {
+      msg.content = textOf(m.content)
+    }
+    if (m.tool_calls) msg.tool_calls = m.tool_calls
+    if (m.tool_call_id != null) msg.tool_call_id = m.tool_call_id
+    if (m.name != null) msg.name = m.name
+    if (m.reasoning != null) msg.reasoning = m.reasoning
+    if (m.reasoning_content != null && msg.reasoning == null) msg.reasoning = m.reasoning_content
+    out.push(msg)
+    // Puter DeepSeek quirk: restate each tool result in a system message.
+    if (msg.role === "tool") {
+      out.push({ role: "system", content: `Tool result for ${msg.name || "tool"}: ${textOf(msg.content)}` })
+    }
+  }
+  return out
+}
+
+// --- Responses API request -> Chat Completions request --------------------------
+
+function responsesToolsToChat(tools) {
+  if (!Array.isArray(tools)) return undefined
+  const out = []
+  for (const tool of tools) {
+    if (!tool || typeof tool !== "object") continue
+    if (tool.type === "function") {
+      out.push({
+        type: "function",
+        function: {
+          name: tool.name,
+          description: tool.description || "",
+          parameters: tool.parameters || { type: "object", properties: {} },
+        },
+      })
+    } else if (tool.type === "custom") {
+      // Codex's apply_patch is a freeform "custom" tool. Expose it to the model as
+      // a function taking one string so a chat-completions model can still call it.
+      out.push({
+        type: "function",
+        function: {
+          name: tool.name,
+          description: tool.description || "",
+          parameters: {
+            type: "object",
+            properties: { input: { type: "string", description: "Raw tool input." } },
+            required: ["input"],
+          },
+        },
+      })
+    }
+  }
+  return out.length ? out : undefined
+}
+
+function responsesToolChoiceToChat(choice, hasTools) {
+  if (!hasTools) return undefined
+  if (choice && typeof choice === "object" && choice.type === "function") {
+    return { type: "function", function: { name: choice.name } }
+  }
+  if (typeof choice === "string") return choice
+  return "auto"
+}
+
+function responsesInputToChat(input) {
+  const messages = []
+  if (typeof input === "string") {
+    messages.push({ role: "user", content: input })
+    return messages
+  }
+  for (const item of Array.isArray(input) ? input : []) {
+    if (typeof item === "string") {
+      messages.push({ role: "user", content: item })
+      continue
+    }
+    if (!item || typeof item !== "object") continue
+    const type = item.type
+    if (type === "message" || (!type && item.role)) {
+      const role = item.role === "developer" ? "system" : item.role || "user"
+      messages.push({ role, content: textOf(item.content) })
+    } else if (type === "function_call") {
+      messages.push({
+        role: "assistant",
+        content: "",
+        tool_calls: [
+          {
+            id: item.call_id || item.id,
+            type: "function",
+            function: { name: item.name, arguments: item.arguments || "{}" },
+          },
+        ],
+      })
+    } else if (type === "custom_tool_call") {
+      messages.push({
+        role: "assistant",
+        content: "",
+        tool_calls: [
+          {
+            id: item.call_id || item.id,
+            type: "function",
+            function: { name: item.name, arguments: JSON.stringify({ input: item.input ?? "" }) },
+          },
+        ],
+      })
+    } else if (type === "function_call_output" || type === "custom_tool_call_output") {
+      messages.push({
+        role: "tool",
+        tool_call_id: item.call_id,
+        name: item.name,
+        content: typeof item.output === "string" ? item.output : textOf(item.output),
+      })
+    }
+    // reasoning / item_reference items are not representable in chat completions.
+  }
+  return messages
+}
+
+function responsesToChat(body) {
+  const messages = []
+  if (typeof body.instructions === "string" && body.instructions.trim()) {
+    messages.push({ role: "system", content: body.instructions })
+  }
+  messages.push(...responsesInputToChat(body.input))
+  const tools = responsesToolsToChat(body.tools)
+  return {
+    messages,
+    model: resolveModel(body.model),
+    tools,
+    toolChoice: tools ? responsesToolChoiceToChat(body.tool_choice, true) : undefined,
+    maxTokens:
+      typeof body.max_output_tokens === "number"
+        ? body.max_output_tokens
+        : typeof body.max_tokens === "number"
+          ? body.max_tokens
+          : undefined,
+    temperature: typeof body.temperature === "number" ? body.temperature : undefined,
+  }
+}
+
+// --- Puter transport ---------------------------------------------------------
+
+class HttpError extends Error {
+  constructor(status, message, body) {
+    super(message)
+    this.status = status
+    this.body = body
+  }
+}
+
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms))
+
+function buildPuterArgs({ model, messages, maxTokens, temperature, tools, toolChoice, stream }) {
+  return {
+    messages,
+    model,
+    stream,
+    ...(maxTokens ? { max_tokens: maxTokens } : {}),
+    ...(typeof temperature === "number" ? { temperature } : {}),
+    ...(tools && tools.length ? { tools } : {}),
+    ...(toolChoice !== undefined ? { tool_choice: toolChoice, toolChoice } : {}),
+  }
+}
+
+function httpErrorFrom(resp, text, parsed) {
+  const msg =
+    (parsed && typeof parsed === "object" && (parsed.message || parsed.error?.message || parsed.error)) ||
+    text ||
+    `Puter request failed (${resp.status})`
+  return new HttpError(resp.status, String(msg).slice(0, 800), parsed ?? text)
+}
+
+async function puterCall({ token, model, messages, maxTokens, temperature, tools, toolChoice, signal }) {
+  const body = {
+    interface: "puter-chat-completion",
+    driver: "ai-chat",
+    method: "complete",
+    args: buildPuterArgs({ model, messages, maxTokens, temperature, tools, toolChoice, stream: false }),
+    auth_token: token,
+    test_mode: false,
+  }
+
+  const resp = await fetch(PUTER_API, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      "User-Agent": "toren-puter-proxy/1.0",
+      Authorization: `Bearer ${token}`,
+    },
+    body: JSON.stringify(body),
+    signal,
+  })
+
+  const text = await resp.text()
+  let parsed = null
+  try {
+    parsed = text ? JSON.parse(text) : null
+  } catch {
+    parsed = null
+  }
+
+  if (!resp.ok) throw httpErrorFrom(resp, text, parsed)
+  if (parsed && typeof parsed === "object" && parsed.success === false) {
+    const err = parsed.error || parsed
+    const code = err?.code || err?.status
+    const status = code === "insufficient_funds" ? 402 : code === "token_auth_failed" ? 401 : 502
+    throw new HttpError(status, String(err?.message || err?.error || "Puter request failed").slice(0, 800), parsed)
+  }
+  return parsed
+}
+
+async function puterCallWithRetry(args) {
+  let delay = 1500
+  for (let attempt = 0; ; attempt++) {
+    try {
+      return await puterCall(args)
+    } catch (err) {
+      const status = err instanceof HttpError ? err.status : 0
+      const msg = err instanceof Error ? err.message : String(err)
+      const retryable =
+        status === 429 ||
+        status === 500 ||
+        status === 502 ||
+        status === 503 ||
+        status === 504 ||
+        /too_many_requests|credits_reserved|reserved by requests|usage is reserved/i.test(msg)
+      if (!retryable || attempt >= 3) throw err
+      await sleep(delay + Math.floor(Math.random() * 400))
+      delay *= 2
+    }
+  }
+}
+
+async function puterStreamFetch({ token, model, messages, maxTokens, temperature, tools, toolChoice, signal }) {
+  const body = {
+    interface: "puter-chat-completion",
+    driver: "ai-chat",
+    method: "complete",
+    args: buildPuterArgs({ model, messages, maxTokens, temperature, tools, toolChoice, stream: true }),
+    auth_token: token,
+    test_mode: false,
+  }
+  const resp = await fetch(PUTER_API, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      "User-Agent": "toren-puter-proxy/1.0",
+      Authorization: `Bearer ${token}`,
+    },
+    body: JSON.stringify(body),
+    signal,
+  })
+  if (!resp.ok) {
+    const text = await resp.text()
+    let parsed = null
+    try {
+      parsed = text ? JSON.parse(text) : null
+    } catch {
+      parsed = null
+    }
+    throw httpErrorFrom(resp, text, parsed)
+  }
+  return resp
+}
+
+async function puterStreamFetchWithRetry(args) {
+  let delay = 1500
+  for (let attempt = 0; ; attempt++) {
+    try {
+      return await puterStreamFetch(args)
+    } catch (err) {
+      const status = err instanceof HttpError ? err.status : 0
+      const msg = err instanceof Error ? err.message : String(err)
+      const retryable =
+        status === 429 ||
+        status === 500 ||
+        status === 502 ||
+        status === 503 ||
+        status === 504 ||
+        /too_many_requests|credits_reserved|reserved by requests|usage is reserved/i.test(msg)
+      if (!retryable || attempt >= 3) throw err
+      await sleep(delay + Math.floor(Math.random() * 400))
+      delay *= 2
+    }
+  }
+}
+
+let queue = Promise.resolve()
+function withMutex(fn) {
+  const run = queue.then(fn, fn)
+  queue = run.then(() => undefined, () => undefined)
+  return run
+}
+
+function normalizeToolCalls(toolCalls) {
+  if (!Array.isArray(toolCalls) || toolCalls.length === 0) return undefined
+  return toolCalls.map((tc, i) => {
+    const fn = tc?.function && typeof tc.function === "object" ? tc.function : {}
+    let args = fn.arguments ?? tc?.arguments ?? "{}"
+    if (typeof args !== "string") {
+      try {
+        args = JSON.stringify(args)
+      } catch {
+        args = "{}"
+      }
+    }
+    return {
+      id: typeof tc?.id === "string" && tc.id ? tc.id : `call_${Date.now().toString(36)}_${i}`,
+      type: "function",
+      function: { name: String(fn.name ?? tc?.name ?? "tool"), arguments: args },
+    }
+  })
+}
+
+function normalizeUsage(raw) {
+  if (!raw || typeof raw !== "object") return undefined
+  const prompt = Number(raw.prompt_tokens ?? raw.prompt ?? raw.input_tokens ?? 0) || 0
+  const completion = Number(raw.completion_tokens ?? raw.completion ?? raw.output_tokens ?? 0) || 0
+  const total = Number(raw.total_tokens ?? prompt + completion) || 0
+  const reasoning =
+    Number(raw?.completion_tokens_details?.reasoning_tokens ?? raw.reasoning_tokens ?? 0) || 0
+  const cached = Number(raw.input_cache_read ?? raw.cached_tokens ?? 0) || 0
+  return {
+    prompt_tokens: prompt,
+    completion_tokens: completion,
+    total_tokens: total,
+    ...(cached ? { prompt_tokens_details: { cached_tokens: cached } } : {}),
+    ...(reasoning ? { completion_tokens_details: { reasoning_tokens: reasoning } } : {}),
+  }
+}
+
+function finishReason(raw, toolCalls) {
+  if (toolCalls && toolCalls.length > 0) return "tool_calls"
+  const reason = typeof raw === "string" ? raw.toLowerCase() : ""
+  if (reason === "tool_calls" || reason === "tool_use") return "tool_calls"
+  if (reason === "length" || reason === "max_tokens") return "length"
+  return "stop"
+}
+
+function toChatResponse(puter, model) {
+  const result = puter?.result ?? puter
+  const msg = result?.message ?? {}
+  const toolCalls = normalizeToolCalls(msg.tool_calls ?? result?.tool_calls)
+  const content = textOf(msg.content) || (typeof result?.text === "string" ? result.text : "")
+  const message = { role: "assistant", content: content || (toolCalls ? null : "") }
+  if (toolCalls) message.tool_calls = toolCalls
+  const reasoning = msg.reasoning ?? msg.reasoning_content
+  if (typeof reasoning === "string" && reasoning) message.reasoning_content = reasoning
+  return {
+    id: `chatcmpl_${Date.now().toString(36)}${Math.random().toString(36).slice(2, 8)}`,
+    object: "chat.completion",
+    created: Math.floor(Date.now() / 1000),
+    model,
+    choices: [
+      {
+        index: 0,
+        message,
+        finish_reason: finishReason(result?.finish_reason ?? result?.stop_reason, toolCalls),
+        logprobs: null,
+      },
+    ],
+    usage: normalizeUsage(result?.usage ?? puter?.usage),
+  }
+}
+
+// --- Responses API response building -----------------------------------------
+
+const uid = (p) => `${p}_${Date.now().toString(36)}${Math.random().toString(36).slice(2, 8)}`
+
+function responseUsage(usage) {
+  if (!usage) return undefined
+  return {
+    input_tokens: usage.prompt_tokens ?? 0,
+    input_tokens_details: { cached_tokens: usage.prompt_tokens_details?.cached_tokens ?? 0 },
+    output_tokens: usage.completion_tokens ?? 0,
+    output_tokens_details: { reasoning_tokens: usage.completion_tokens_details?.reasoning_tokens ?? 0 },
+    total_tokens: usage.total_tokens ?? 0,
+  }
+}
+
+function buildResponseItems(msg) {
+  const items = []
+  const reasoning = msg.reasoning_content
+  if (typeof reasoning === "string" && reasoning) {
+    items.push({
+      type: "reasoning",
+      id: uid("rs"),
+      summary: [{ type: "summary_text", text: reasoning }],
+    })
+  }
+  const content = textOf(msg.content)
+  if (content) {
+    items.push({
+      type: "message",
+      id: uid("msg"),
+      status: "completed",
+      role: "assistant",
+      content: [{ type: "output_text", text: content, annotations: [] }],
+    })
+  }
+  for (const tc of msg.tool_calls || []) {
+    items.push({
+      type: "function_call",
+      id: uid("fc"),
+      status: "completed",
+      call_id: tc.id,
+      name: tc.function.name,
+      arguments: tc.function.arguments,
+    })
+  }
+  return items
+}
+
+function responseObject(id, model, status, items, usage) {
+  return {
+    id,
+    object: "response",
+    created_at: Math.floor(Date.now() / 1000),
+    status,
+    model,
+    output: items,
+    parallel_tool_calls: false,
+    tool_choice: "auto",
+    usage: responseUsage(usage),
+  }
+}
+
+// Emit the Responses SSE stream Codex consumes. Deltas are emitted for the TUI,
+// but the authoritative content is in the output_item.done / response.completed
+// events, so a fully-buffered upstream response is fine.
+function writeResponsesStream(res, chatResponse) {
+  const msg = chatResponse.choices?.[0]?.message ?? {}
+  const model = chatResponse.model
+  const id = uid("resp")
+  let seq = 0
+  const emit = (type, payload) => {
+    res.write(`event: ${type}\ndata: ${JSON.stringify({ type, sequence_number: seq++, ...payload })}\n\n`)
+  }
+
+  res.writeHead(200, {
+    "Content-Type": "text/event-stream",
+    "Cache-Control": "no-cache",
+    Connection: "keep-alive",
+    "Access-Control-Allow-Origin": "*",
+  })
+
+  emit("response.created", { response: responseObject(id, model, "in_progress", [], null) })
+  emit("response.in_progress", { response: responseObject(id, model, "in_progress", [], null) })
+
+  const items = buildResponseItems(msg)
+  items.forEach((item, index) => {
+    if (item.type === "reasoning") {
+      emit("response.output_item.added", {
+        output_index: index,
+        item: { ...item, summary: [] },
+      })
+      for (const part of item.summary) {
+        emit("response.reasoning_summary_text.delta", { item_id: item.id, output_index: index, summary_index: 0, delta: part.text })
+      }
+      emit("response.output_item.done", { output_index: index, item })
+      return
+    }
+    if (item.type === "message") {
+      emit("response.output_item.added", {
+        output_index: index,
+        item: { ...item, status: "in_progress", content: [] },
+      })
+      emit("response.content_part.added", {
+        item_id: item.id,
+        output_index: index,
+        content_index: 0,
+        part: { type: "output_text", text: "", annotations: [] },
+      })
+      emit("response.output_text.delta", {
+        item_id: item.id,
+        output_index: index,
+        content_index: 0,
+        delta: item.content[0].text,
+      })
+      emit("response.output_text.done", {
+        item_id: item.id,
+        output_index: index,
+        content_index: 0,
+        text: item.content[0].text,
+      })
+      emit("response.content_part.done", {
+        item_id: item.id,
+        output_index: index,
+        content_index: 0,
+        part: item.content[0],
+      })
+      emit("response.output_item.done", { output_index: index, item })
+      return
+    }
+    // function_call
+    emit("response.output_item.added", {
+      output_index: index,
+      item: { ...item, status: "in_progress", arguments: "" },
+    })
+    emit("response.function_call_arguments.delta", {
+      item_id: item.id,
+      output_index: index,
+      delta: item.arguments,
+    })
+    emit("response.function_call_arguments.done", {
+      item_id: item.id,
+      output_index: index,
+      arguments: item.arguments,
+    })
+    emit("response.output_item.done", { output_index: index, item })
+  })
+
+  emit("response.completed", {
+    response: responseObject(id, model, "completed", items, chatResponse.usage),
+  })
+  res.end()
+}
+
+// --- Handlers ---------------------------------------------------------------
+
+async function handleChat(req, res) {
+  const raw = await readBody(req)
+  let body
+  try {
+    body = raw ? JSON.parse(raw) : {}
+  } catch {
+    throw new HttpError(400, "Invalid JSON body")
+  }
+  const model = resolveModel(body.model)
+  const messages = normalizeMessages(Array.isArray(body.messages) ? body.messages : [])
+  if (messages.length === 0) throw new HttpError(400, "messages is required")
+  const token = readToken()
+  if (!token) throw new HttpError(401, "Missing Puter token: set PUTER_TOKEN or ~/.config/puter/token")
+
+  const result = await withMutex(() =>
+    puterCallWithRetry({
+      token,
+      model,
+      messages,
+      maxTokens:
+        typeof body.max_tokens === "number"
+          ? body.max_tokens
+          : typeof body.max_completion_tokens === "number"
+            ? body.max_completion_tokens
+            : undefined,
+      temperature: typeof body.temperature === "number" ? body.temperature : undefined,
+      tools: Array.isArray(body.tools) && body.tools.length ? body.tools : undefined,
+      toolChoice: body.tool_choice,
+    }),
+  )
+
+  json(res, 200, toChatResponse(result, model))
+}
+
+async function streamResponses(res, chat, token) {
+  const upstream = await puterStreamFetchWithRetry({ token, ...chat })
+  const id = uid("resp")
+  let seq = 0
+  let clientGone = false
+  const emit = (type, payload) => {
+    if (clientGone || res.writableEnded) return
+    res.write(`event: ${type}\ndata: ${JSON.stringify({ type, sequence_number: seq++, ...payload })}\n\n`)
+  }
+
+  res.writeHead(200, {
+    "Content-Type": "text/event-stream",
+    "Cache-Control": "no-cache",
+    Connection: "keep-alive",
+    "Access-Control-Allow-Origin": "*",
+    "X-Accel-Buffering": "no",
+  })
+  emit("response.created", { response: responseObject(id, chat.model, "in_progress", [], null) })
+  emit("response.in_progress", { response: responseObject(id, chat.model, "in_progress", [], null) })
+
+  const items = []
+  const toolCalls = []
+  let outputIndex = 0
+  let reasoning = null
+  let message = null
+  let usage = null
+  let finish = undefined
+
+  const closeReasoning = () => {
+    if (!reasoning) return
+    const item = {
+      type: "reasoning",
+      id: reasoning.id,
+      summary: reasoning.text ? [{ type: "summary_text", text: reasoning.text }] : [],
+    }
+    emit("response.output_item.done", { output_index: reasoning.index, item })
+    items.push(item)
+    reasoning = null
+  }
+
+  const closeMessage = () => {
+    if (!message) return
+    const item = {
+      type: "message",
+      id: message.id,
+      status: "completed",
+      role: "assistant",
+      content: [{ type: "output_text", text: message.text, annotations: [] }],
+    }
+    if (message.text) {
+      emit("response.output_text.done", {
+        item_id: message.id,
+        output_index: message.index,
+        content_index: 0,
+        text: message.text,
+      })
+      emit("response.content_part.done", {
+        item_id: message.id,
+        output_index: message.index,
+        content_index: 0,
+        part: item.content[0],
+      })
+    }
+    emit("response.output_item.done", { output_index: message.index, item })
+    items.push(item)
+    message = null
+  }
+
+  const handleChunk = (chunk) => {
+    if (!chunk || typeof chunk !== "object") return
+
+    if (chunk.type === "reasoning") {
+      const text = typeof chunk.reasoning === "string" ? chunk.reasoning : ""
+      if (!text) return
+      closeMessage()
+      if (!reasoning) {
+        const rid = uid("rs")
+        reasoning = { id: rid, index: outputIndex++, text: "" }
+        emit("response.output_item.added", {
+          output_index: reasoning.index,
+          item: { type: "reasoning", id: rid, summary: [] },
+        })
+      }
+      reasoning.text += text
+      emit("response.reasoning_summary_text.delta", {
+        item_id: reasoning.id,
+        output_index: reasoning.index,
+        summary_index: 0,
+        delta: text,
+      })
+      return
+    }
+
+    if (chunk.type === "text") {
+      const text = typeof chunk.text === "string" ? chunk.text : ""
+      if (!text) return
+      closeReasoning()
+      if (!message) {
+        const mid = uid("msg")
+        message = { id: mid, index: outputIndex++, text: "" }
+        emit("response.output_item.added", {
+          output_index: message.index,
+          item: { type: "message", id: mid, status: "in_progress", role: "assistant", content: [] },
+        })
+        emit("response.content_part.added", {
+          item_id: mid,
+          output_index: message.index,
+          content_index: 0,
+          part: { type: "output_text", text: "", annotations: [] },
+        })
+      }
+      message.text += text
+      emit("response.output_text.delta", {
+        item_id: message.id,
+        output_index: message.index,
+        content_index: 0,
+        delta: text,
+      })
+      return
+    }
+
+    if (chunk.type === "tool_use") {
+      closeReasoning()
+      closeMessage()
+      const callId = chunk.id || chunk.call_id || uid("call")
+      const name = chunk.name || "tool"
+      let args
+      try {
+        args = JSON.stringify(chunk.input ?? {})
+      } catch {
+        args = "{}"
+      }
+      const index = outputIndex++
+      const item = {
+        type: "function_call",
+        id: uid("fc"),
+        status: "completed",
+        call_id: callId,
+        name,
+        arguments: args,
+      }
+      emit("response.output_item.added", {
+        output_index: index,
+        item: { ...item, status: "in_progress", arguments: "" },
+      })
+      emit("response.function_call_arguments.delta", {
+        item_id: item.id,
+        output_index: index,
+        delta: args,
+      })
+      emit("response.function_call_arguments.done", {
+        item_id: item.id,
+        output_index: index,
+        arguments: args,
+      })
+      emit("response.output_item.done", { output_index: index, item })
+      items.push(item)
+      toolCalls.push(item)
+      return
+    }
+
+    if (chunk.type === "usage") {
+      usage = normalizeUsage(chunk.usage)
+      finish = chunk.finish_reason ?? chunk.stopReason
+      return
+    }
+
+    if (chunk.type === "error") {
+      const message = chunk.message || chunk.error?.message || "upstream stream error"
+      emit("error", { message: String(message) })
+    }
+  }
+
+  const onClose = () => {
+    if (!res.writableEnded) {
+      clientGone = true
+      try {
+        void upstream.body.cancel().catch(() => {})
+      } catch {}
+    }
+  }
+  res.on("close", onClose)
+
+  const reader = upstream.body.getReader()
+  const decoder = new TextDecoder()
+  let buffer = ""
+  try {
+    while (!clientGone) {
+      const { done, value } = await reader.read()
+      if (done) break
+      buffer += decoder.decode(value, { stream: true })
+      let newline
+      while ((newline = buffer.indexOf("\n")) >= 0) {
+        const line = buffer.slice(0, newline).trim()
+        buffer = buffer.slice(newline + 1)
+        if (!line) continue
+        try {
+          handleChunk(JSON.parse(line))
+        } catch {}
+      }
+    }
+    if (!clientGone) {
+      buffer += decoder.decode()
+      if (buffer.trim()) {
+        try {
+          handleChunk(JSON.parse(buffer.trim()))
+        } catch {}
+      }
+    }
+  } catch (err) {
+    if (!clientGone) {
+      emit("error", { message: err instanceof Error ? err.message : String(err) })
+    }
+  } finally {
+    res.off("close", onClose)
+  }
+
+  if (clientGone || res.writableEnded) return
+  closeReasoning()
+  closeMessage()
+  emit("response.completed", {
+    response: responseObject(id, chat.model, "completed", items, usage),
+  })
+  res.end()
+}
+
+async function handleResponses(req, res) {
+  const raw = await readBody(req)
+  let body
+  try {
+    body = raw ? JSON.parse(raw) : {}
+  } catch {
+    throw new HttpError(400, "Invalid JSON body")
+  }
+  const chat = responsesToChat(body)
+  if (chat.messages.length === 0) throw new HttpError(400, "input is required")
+  const token = readToken()
+  if (!token) throw new HttpError(401, "Missing Puter token: set PUTER_TOKEN or ~/.config/puter/token")
+
+  if (body.stream) {
+    await withMutex(() => streamResponses(res, chat, token))
+    return
+  }
+
+  const result = await withMutex(() => puterCallWithRetry({ token, ...chat }))
+  const response = toChatResponse(result, chat.model)
+  // Non-streaming Responses API shape.
+  const msg = response.choices?.[0]?.message ?? {}
+  json(res, 200, responseObject(uid("resp"), chat.model, "completed", buildResponseItems(msg), response.usage))
+}
+
+const server = http.createServer(async (req, res) => {
+  try {
+    const url = new URL(req.url || "/", "http://127.0.0.1")
+
+    if (req.method === "OPTIONS") {
+      res.writeHead(204, {
+        "Access-Control-Allow-Origin": "*",
+        "Access-Control-Allow-Methods": "GET,POST,OPTIONS",
+        "Access-Control-Allow-Headers": "Content-Type, Authorization",
+      })
+      res.end()
+      return
+    }
+
+    if (req.method === "GET" && (url.pathname === "/health" || url.pathname === "/healthz")) {
+      json(res, 200, {
+        ok: true,
+        provider: "puter",
+        models: MODELS.map((m) => m.id),
+        token: readToken() ? "configured" : "missing",
+      })
+      return
+    }
+
+    if (req.method === "GET" && (url.pathname === "/v1/models" || url.pathname === "/models")) {
+      json(res, 200, {
+        object: "list",
+        data: MODELS.map((m) => ({
+          id: m.id,
+          object: "model",
+          created: Math.floor(Date.now() / 1000),
+          owned_by: "puter",
+          name: m.name,
+        })),
+      })
+      return
+    }
+
+    if (req.method === "POST" && (url.pathname === "/v1/chat/completions" || url.pathname === "/chat/completions")) {
+      await handleChat(req, res)
+      return
+    }
+
+    if (req.method === "POST" && (url.pathname === "/v1/responses" || url.pathname === "/responses")) {
+      await handleResponses(req, res)
+      return
+    }
+
+    json(res, 404, { error: { message: `Not found: ${req.method} ${url.pathname}`, type: "not_found" } })
+  } catch (err) {
+    const status = err instanceof HttpError ? err.status : 500
+    const message = err instanceof Error ? err.message : String(err)
+    const body =
+      err instanceof HttpError && err.body && typeof err.body === "object"
+        ? { error: { message, type: "puter_error", upstream: err.body } }
+        : { error: { message, type: "puter_error" } }
+    if (!res.headersSent) json(res, status, body)
+    else try { res.end() } catch {}
+  }
+})
+
+server.listen(PORT, "127.0.0.1", () => {
+  console.log(`[puter-proxy] listening on http://127.0.0.1:${PORT} (token ${readToken() ? "configured" : "MISSING"})`)
+})
