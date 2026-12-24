@@ -25,7 +25,7 @@ for a fix before public disclosure. There is no paid bug bounty.
 In scope:
 
 - Leakage of Puter tokens or other credentials by the CLI, proxy, TUI, logs,
-  sessions, or demo.
+  sessions, or output.
 - Approval bypasses that execute a tool without the expected user confirmation
   (for example, shell injection into an auto-run tool or parser confusion in
   inline `<|tool|>` tokens).
@@ -45,8 +45,6 @@ Out of scope:
   unless it bypasses an approval gate or leaks credentials.
 - Model output quality, Puter account billing/credits, or upstream Puter API
   availability.
-- Vulnerabilities in the optional third-party tools used only to regenerate the
-  demo (`websockets`, `imageio-ffmpeg`, Chromium).
 
 ## Handling secrets
 

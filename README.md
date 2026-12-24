@@ -5,19 +5,12 @@ sessions, has 20 built-in tools, and talks to Puter through a small local proxy.
 The CLI is Python 3.10+ with no third-party packages. The proxy is a single
 Node.js script.
 
-![Toren CLI demo](docs/demo.gif)
-
-The demo page in [`demo/index.html`](demo/index.html) recreates the TUI in a
-browser. You can open it directly or serve it locally; see
-[`demo/README.md`](demo/README.md) for previewing and recording notes.
-
 ## Requirements
 
 | Part | Needs |
 | --- | --- |
 | CLI and TUI | Python 3.10+, Linux, macOS, or WSL (`termios` and `select`) |
 | Bundled proxy | Node.js 18+ |
-| Demo recorder (optional) | Chromium or Chrome, `websockets`, `imageio-ffmpeg` (or `ffmpeg` on `PATH`) |
 
 You can also point Toren at any OpenAI Responses-compatible endpoint with
 `--proxy`.
@@ -295,7 +288,6 @@ default.
 | `TOREN_SESSIONS_DIR` | `toren` | Override sessions directory |
 | `TOREN_PLAIN` | `toren` | Set to `1` to force plain mode |
 | `NO_COLOR` | `toren login` | Disable ANSI color in login output |
-| `CHROMIUM` | `demo/record_demo.py` | Chromium or Chrome binary for the recorder |
 
 ## Proxy and models
 
@@ -338,11 +330,9 @@ implements `GET /models` and `POST /v1/responses` with SSE streaming.
 ├── tessera/              # terminal UI engine (style, text, screen, input, terminal)
 ├── toren_tui/            # compatibility shim for old tessera imports
 ├── puter-proxy           # local Node bridge to Puter
-├── demo/                 # browser demo page and GIF recorder
-├── docs/                 # demo.gif and demo-poster.png
 ├── tests/                # standard-library tests for login and token handling
 ├── install.sh            # local installer
-├── Makefile              # check, demo, and preview targets
+├── Makefile              # check target
 ├── SECURITY.md
 └── LICENSE
 ```
@@ -389,33 +379,14 @@ Planned work, in rough order. Nothing here is a promise of a release date.
 - More tests: mock Responses endpoint integration tests, parser fuzzing, and TUI
   snapshot tests.
 
-## Demo page
-
-The browser demo lives in [`demo/`](demo/README.md). To preview it:
-
-```bash
-python3 -m http.server 8000 --directory demo
-# visit http://127.0.0.1:8000/
-```
-
-To rebuild the GIF, install the optional recorder dependencies and run:
-
-```bash
-python3 -m pip install websockets imageio-ffmpeg
-python3 demo/record_demo.py
-```
-
-`make demo` runs the recorder with default settings. `make check` compiles the
-Python files, checks syntax for the proxy and demo script, and runs the tests.
-See [`demo/README.md`](demo/README.md) for recorder options and timeline notes.
-
 ## Contributing
 
 1. Fork the repository and create a branch.
-2. Run `make check` before opening a pull request.
+2. Run `make check` before opening a pull request. `make check` compiles the
+   Python files, checks the proxy syntax, and runs the tests.
 3. Do not include real tokens, personal paths, session data, or `.env` files in
    commits, issues, or screenshots.
-4. Update `README.md` and the demo when behavior or UI output changes.
+4. Update `README.md` when behavior or UI output changes.
 
 Issues and pull requests are welcome at
 [github.com/wigmastrrrrrrrrjr/toren](https://github.com/wigmastrrrrrrrrjr/toren).

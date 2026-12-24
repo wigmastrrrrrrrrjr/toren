@@ -129,13 +129,6 @@ def save_puter_token(token: str, path: str | None = None) -> str:
 # ---------------------------------------------------------------------------
 
 
-FAVICON_SVG = """<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32">
-<rect width="32" height="32" rx="7" fill="#11100d"/>
-<path d="M6 6h20v5H18v15h-4V11H6z" fill="#ffd166"/>
-</svg>
-"""
-
-
 LOGIN_PAGE = r"""<!doctype html>
 <html lang="en">
 <head>
@@ -143,19 +136,15 @@ LOGIN_PAGE = r"""<!doctype html>
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="color-scheme" content="dark">
   <meta name="toren-state" content="__TOREN_STATE__">
-  <title>Sign in with Puter · Toren CLI</title>
-  <link rel="icon" href="/favicon.svg" type="image/svg+xml">
+  <title>Sign in with Puter</title>
   <style>
     :root {
       --amber: #ffd166;
       --amber-2: #d7af5f;
-      --amber-3: #9a7d4d;
       --green: #8bd88b;
       --red: #ff9484;
       --text: #ece6da;
       --muted: #9d978d;
-      --faint: #746f66;
-      --panel: #11100d;
       --border: rgba(255, 209, 102, 0.22);
       --sans: "DejaVu Sans", "Liberation Sans", system-ui, -apple-system, "Segoe UI", sans-serif;
       --mono: "DejaVu Sans Mono", "Liberation Mono", "SFMono-Regular", Menlo, Consolas, monospace;
@@ -168,197 +157,62 @@ LOGIN_PAGE = r"""<!doctype html>
       display: flex;
       align-items: center;
       justify-content: center;
-      padding: 28px 16px;
+      padding: 24px 16px;
       color: var(--text);
       font-family: var(--sans);
       -webkit-font-smoothing: antialiased;
       background:
-        radial-gradient(820px 520px at 10% 4%, rgba(255, 196, 84, 0.14), transparent 64%),
-        radial-gradient(760px 540px at 94% 100%, rgba(194, 112, 46, 0.11), transparent 68%),
-        linear-gradient(155deg, #0d0c0a 0%, #080807 50%, #0b0907 100%);
-      overflow-x: hidden;
-    }
-    body::before {
-      content: "";
-      position: fixed;
-      inset: 0;
-      pointer-events: none;
-      background-image:
-        linear-gradient(rgba(255, 255, 255, 0.022) 1px, transparent 1px),
-        linear-gradient(90deg, rgba(255, 255, 255, 0.022) 1px, transparent 1px);
-      background-size: 44px 44px;
-      -webkit-mask-image: radial-gradient(ellipse at center, black 15%, transparent 76%);
-      mask-image: radial-gradient(ellipse at center, black 15%, transparent 76%);
-    }
-    .shell {
-      position: relative;
-      width: min(580px, 100%);
-      animation: rise 0.55s cubic-bezier(0.2, 0.8, 0.2, 1) both;
-    }
-    @keyframes rise {
-      from { opacity: 0; transform: translateY(10px) scale(0.992); }
-      to { opacity: 1; transform: translateY(0) scale(1); }
-    }
-    .brand {
-      display: flex;
-      align-items: center;
-      gap: 12px;
-      padding: 0 4px 14px;
-      font-family: var(--mono);
-    }
-    .mark {
-      width: 42px;
-      height: 22px;
-      flex: none;
-      filter: drop-shadow(0 4px 10px rgba(0, 0, 0, 0.4));
-    }
-    .brand-name {
-      color: var(--amber);
-      font-size: 17px;
-      font-weight: 700;
-      letter-spacing: 0.005em;
-      white-space: nowrap;
-    }
-    .brand-name .diamond {
-      color: var(--amber-2);
-      margin-right: 0.6ch;
-    }
-    .brand-name .cli {
-      color: var(--amber-2);
-      font-weight: 400;
-      margin-left: 0.6ch;
-    }
-    .brand-tag {
-      margin-left: auto;
-      color: var(--faint);
-      font-size: 11px;
-      letter-spacing: 0.1em;
-      text-transform: uppercase;
-      white-space: nowrap;
+        radial-gradient(640px 420px at 50% 0%, rgba(255, 196, 84, 0.12), transparent 65%),
+        linear-gradient(160deg, #0d0c0a 0%, #080807 55%, #0b0907 100%);
     }
     .card {
-      position: relative;
-      padding: 32px 36px 24px;
+      width: min(420px, 100%);
+      padding: 32px;
       border: 1px solid var(--border);
-      border-radius: 16px;
-      background:
-        radial-gradient(420px 200px at 50% 0%, rgba(255, 196, 84, 0.04), transparent 72%),
-        linear-gradient(180deg, #15130f 0%, #100f0c 100%);
-      box-shadow:
-        0 34px 90px rgba(0, 0, 0, 0.72),
-        0 10px 28px rgba(0, 0, 0, 0.46),
-        0 0 0 1px rgba(0, 0, 0, 0.55),
-        0 0 80px rgba(255, 176, 70, 0.055);
-      overflow: hidden;
-    }
-    .card::before {
-      content: "";
-      position: absolute;
-      top: 0;
-      left: 12%;
-      right: 12%;
-      height: 1px;
-      background: linear-gradient(90deg, transparent, rgba(255, 209, 102, 0.55), transparent);
-      opacity: 0.55;
-    }
-    .eyebrow {
-      color: var(--amber-3);
-      font-family: var(--mono);
-      font-size: 11.5px;
-      font-weight: 700;
-      letter-spacing: 0.13em;
-      text-transform: uppercase;
-      margin-bottom: 10px;
+      border-radius: 14px;
+      background: linear-gradient(180deg, #15130f 0%, #100f0c 100%);
+      box-shadow: 0 28px 70px rgba(0, 0, 0, 0.65);
     }
     h1 {
-      margin: 0 0 10px;
-      font-size: clamp(25px, 4vw, 31px);
-      line-height: 1.15;
-      letter-spacing: -0.022em;
+      margin: 0 0 8px;
       color: #fff5df;
-      font-weight: 700;
+      font-size: 26px;
+      line-height: 1.2;
+      letter-spacing: -0.015em;
     }
     .lede {
-      margin: 0 0 21px;
-      color: var(--muted);
-      font-size: 14.5px;
-      line-height: 1.58;
-      max-width: 48ch;
-    }
-    .steps {
-      display: grid;
-      gap: 9px;
       margin: 0 0 24px;
-      padding: 15px 16px;
-      border: 1px solid rgba(255, 255, 255, 0.055);
-      border-radius: 10px;
-      background: rgba(0, 0, 0, 0.18);
+      color: var(--muted);
+      font-size: 14px;
+      line-height: 1.5;
     }
-    .step {
-      display: flex;
-      align-items: baseline;
-      gap: 10px;
-      color: #b7b1a6;
-      font-size: 13.5px;
-      line-height: 1.45;
-    }
-    .step strong { color: var(--text); font-weight: 700; }
-    .step .n {
-      flex: none;
-      width: 21px;
-      height: 21px;
-      display: inline-flex;
-      align-items: center;
-      justify-content: center;
-      border: 1px solid rgba(255, 209, 102, 0.28);
-      border-radius: 50%;
-      color: var(--amber);
-      font-family: var(--mono);
-      font-size: 11px;
-      font-weight: 700;
-      transform: translateY(2px);
-    }
+    .lede[hidden] { display: none; }
     .signin {
-      position: relative;
       width: 100%;
-      height: 52px;
-      padding: 0 20px;
+      height: 48px;
+      padding: 0 18px;
       display: flex;
       align-items: center;
       justify-content: center;
       gap: 10px;
       border: 1px solid #f0c35c;
-      border-radius: 10px;
+      border-radius: 9px;
       background: linear-gradient(180deg, #ffd97a 0%, #f6c453 100%);
       color: #1b1508;
       font-family: var(--sans);
-      font-size: 15.5px;
+      font-size: 15px;
       font-weight: 700;
-      letter-spacing: -0.005em;
       cursor: pointer;
-      box-shadow:
-        0 10px 28px rgba(255, 186, 62, 0.2),
-        inset 0 1px 0 rgba(255, 255, 255, 0.45);
-      transition: transform 0.14s ease, box-shadow 0.14s ease, filter 0.14s ease;
+      transition: filter 0.14s ease, transform 0.14s ease;
     }
-    .signin:hover:not(:disabled) {
-      filter: brightness(1.045);
-      transform: translateY(-1px);
-      box-shadow:
-        0 14px 34px rgba(255, 186, 62, 0.26),
-        inset 0 1px 0 rgba(255, 255, 255, 0.5);
-    }
-    .signin:active:not(:disabled) { transform: translateY(0.5px) scale(0.997); }
-    .signin:focus-visible {
-      outline: 2px solid #fff5df;
-      outline-offset: 3px;
-    }
+    .signin:hover:not(:disabled) { filter: brightness(1.04); transform: translateY(-1px); }
+    .signin:active:not(:disabled) { transform: translateY(0); }
+    .signin:focus-visible { outline: 2px solid #fff5df; outline-offset: 3px; }
     .signin:disabled { cursor: progress; filter: saturate(0.85) brightness(0.94); }
-    .signin .arrow { font-family: var(--mono); font-weight: 400; transform: translateY(-1px); }
-    .signin .ring {
+    .ring {
       display: none;
-      width: 15px;
-      height: 15px;
+      width: 14px;
+      height: 14px;
       border: 2px solid rgba(27, 21, 8, 0.22);
       border-top-color: #1b1508;
       border-right-color: #1b1508;
@@ -366,16 +220,14 @@ LOGIN_PAGE = r"""<!doctype html>
       animation: spin 0.8s linear infinite;
     }
     .signin.loading .ring { display: inline-block; }
-    .signin.loading .arrow { display: none; }
     @keyframes spin { to { transform: rotate(360deg); } }
     .status {
       display: flex;
       align-items: center;
-      gap: 9px;
-      margin-top: 13px;
+      gap: 8px;
+      margin-top: 14px;
       color: var(--amber-2);
-      font-family: var(--mono);
-      font-size: 12.5px;
+      font-size: 13px;
       line-height: 1.5;
     }
     .status[hidden] { display: none; }
@@ -390,8 +242,8 @@ LOGIN_PAGE = r"""<!doctype html>
       animation: spin 0.85s linear infinite;
     }
     .error {
-      margin-top: 13px;
-      padding: 11px 13px;
+      margin-top: 14px;
+      padding: 10px 12px;
       border: 1px solid rgba(255, 148, 132, 0.28);
       border-radius: 8px;
       background: rgba(120, 40, 28, 0.16);
@@ -401,36 +253,12 @@ LOGIN_PAGE = r"""<!doctype html>
     }
     .error[hidden] { display: none; }
     .success {
-      display: flex;
-      align-items: flex-start;
-      gap: 14px;
-      padding: 16px;
+      padding: 14px;
       border: 1px solid rgba(139, 216, 139, 0.3);
-      border-radius: 11px;
+      border-radius: 9px;
       background: rgba(72, 120, 64, 0.13);
-      animation: pop 0.36s cubic-bezier(0.2, 0.9, 0.25, 1.15) both;
     }
     .success[hidden] { display: none; }
-    @keyframes pop {
-      from { opacity: 0; transform: scale(0.975) translateY(4px); }
-      to { opacity: 1; transform: scale(1) translateY(0); }
-    }
-    .check {
-      flex: none;
-      width: 30px;
-      height: 30px;
-      display: flex;
-      align-items: center;
-      justify-content: center;
-      border-radius: 50%;
-      background: rgba(139, 216, 139, 0.16);
-      border: 1px solid rgba(139, 216, 139, 0.45);
-      color: var(--green);
-      font-family: var(--mono);
-      font-size: 16px;
-      font-weight: 700;
-      box-shadow: 0 0 18px rgba(139, 216, 139, 0.14);
-    }
     .success-title {
       color: #f1ffe9;
       font-size: 15px;
@@ -442,54 +270,16 @@ LOGIN_PAGE = r"""<!doctype html>
       margin-top: 4px;
       color: #a9b6a2;
       font-size: 13px;
-      line-height: 1.55;
+      line-height: 1.5;
+      overflow-wrap: anywhere;
     }
     .success-sub code {
       color: var(--amber-2);
       font-family: var(--mono);
       font-size: 12px;
-      overflow-wrap: anywhere;
     }
-    .card.done .steps,
-    .card.done .lede { opacity: 0.55; }
-    .steps, .lede { transition: opacity 0.3s ease; }
-    .trust {
-      display: flex;
-      align-items: center;
-      gap: 8px;
-      margin-top: 20px;
-      padding-top: 15px;
-      border-top: 1px solid rgba(255, 255, 255, 0.055);
-      color: var(--faint);
-      font-family: var(--mono);
-      font-size: 11.5px;
-      line-height: 1.45;
-    }
-    .trust .dot {
-      flex: none;
-      width: 6px;
-      height: 6px;
-      border-radius: 50%;
-      background: var(--green);
-      box-shadow: 0 0 8px rgba(139, 216, 139, 0.55);
-    }
-    .foot {
-      display: flex;
-      justify-content: center;
-      align-items: center;
-      gap: 8px;
-      padding-top: 15px;
-      color: #5d5850;
-      font-family: var(--mono);
-      font-size: 11.5px;
-    }
-    .foot .sep { color: #403c36; }
-    .foot .puter { color: #807a70; }
-    @media (max-width: 520px) {
-      body { padding: 16px 10px; align-items: flex-start; }
-      .card { padding: 25px 20px 20px; border-radius: 14px; }
-      .brand-tag { display: none; }
-      .lede { font-size: 14px; }
+    @media (max-width: 480px) {
+      .card { padding: 24px 20px; }
     }
     @media (prefers-reduced-motion: reduce) {
       *, *::before, *::after {
@@ -501,57 +291,25 @@ LOGIN_PAGE = r"""<!doctype html>
   </style>
 </head>
 <body>
-  <main class="shell">
-    <header class="brand">
-      <svg class="mark" viewBox="0 0 30 15" aria-hidden="true" shape-rendering="crispEdges">
-        <path d="M0 0h30v4H17v11h-4V4H0z" fill="#8a857d"/>
-      </svg>
-      <span class="brand-name"><span class="diamond">◆</span>toren<span class="cli">cli</span></span>
-      <span class="brand-tag">Puter authentication</span>
-    </header>
+  <main class="card" id="card" aria-labelledby="title">
+    <h1 id="title">Sign in with Puter</h1>
+    <p class="lede" id="lede">Use your Puter account to continue.</p>
 
-    <section class="card" id="card" aria-labelledby="title">
-      <div class="eyebrow">Account login</div>
-      <h1 id="title">Sign in with Puter</h1>
-      <p class="lede">Connect your Puter account so Toren can use its models. Authentication happens in Puter's own sign-in window, so no token needs to be pasted into the terminal.</p>
+    <button class="signin" id="signin" type="button" autofocus>
+      <span class="ring" aria-hidden="true"></span>
+      <span class="label" id="signin-label">Sign in with Puter</span>
+    </button>
 
-      <div class="steps" aria-label="How it works">
-        <div class="step"><span class="n">1</span><span>Click <strong>Sign in with Puter</strong> below.</span></div>
-        <div class="step"><span class="n">2</span><span>Sign in or create an account in the Puter window.</span></div>
-        <div class="step"><span class="n">3</span><span>Return here. Toren saves the token automatically.</span></div>
-      </div>
+    <div class="status" id="status" hidden role="status" aria-live="polite">
+      <span class="status-ring" aria-hidden="true"></span>
+      <span id="status-text"></span>
+    </div>
+    <div class="error" id="error" hidden role="alert"></div>
 
-      <button class="signin" id="signin" type="button" autofocus>
-        <span class="ring" aria-hidden="true"></span>
-        <span class="label" id="signin-label">Sign in with Puter</span>
-        <span class="arrow" aria-hidden="true">→</span>
-      </button>
-
-      <div class="status" id="status" hidden role="status" aria-live="polite">
-        <span class="status-ring" aria-hidden="true"></span>
-        <span id="status-text"></span>
-      </div>
-      <div class="error" id="error" hidden role="alert"></div>
-
-      <div class="success" id="success" hidden>
-        <div class="check" aria-hidden="true">✓</div>
-        <div>
-          <div class="success-title" id="success-title">Signed in to Puter</div>
-          <div class="success-sub">Token saved to <code id="token-path">__TOREN_TOKEN_PATH__</code> (mode 600). You can close this tab and return to your terminal.</div>
-        </div>
-      </div>
-
-      <div class="trust">
-        <span class="dot" aria-hidden="true"></span>
-        <span>Localhost only · served by Toren on 127.0.0.1:__TOREN_PORT__</span>
-      </div>
-    </section>
-
-    <footer class="foot">
-      <span>toren login</span>
-      <span class="sep">·</span>
-      <span>Powered by <span class="puter">Puter.js</span></span>
-    </footer>
+    <div class="success" id="success" hidden>
+      <div class="success-title" id="success-title">Signed in</div>
+      <div class="success-sub">Token saved to <code id="token-path">__TOREN_TOKEN_PATH__</code>. You can close this tab.</div>
+    </div>
   </main>
 
   <script src="https://js.puter.com/v2/"></script>
@@ -563,12 +321,12 @@ LOGIN_PAGE = r"""<!doctype html>
       var STATE = meta ? meta.getAttribute("content") || "" : "";
       var btn = document.getElementById("signin");
       var btnLabel = document.getElementById("signin-label");
+      var lede = document.getElementById("lede");
       var statusBox = document.getElementById("status");
       var statusText = document.getElementById("status-text");
       var errorBox = document.getElementById("error");
       var successBox = document.getElementById("success");
       var successTitle = document.getElementById("success-title");
-      var card = document.getElementById("card");
       var busy = false;
       var done = false;
 
@@ -576,7 +334,7 @@ LOGIN_PAGE = r"""<!doctype html>
         busy = value;
         btn.disabled = value;
         btn.classList.toggle("loading", value);
-        btnLabel.textContent = value ? "Waiting for Puter…" : "Sign in with Puter";
+        btnLabel.textContent = value ? "Waiting for Puter\u2026" : "Sign in with Puter";
       }
 
       function showStatus(text) {
@@ -630,7 +388,7 @@ LOGIN_PAGE = r"""<!doctype html>
           return;
         }
         setBusy(true);
-        showStatus("Opening the Puter sign-in window…");
+        showStatus("Opening sign-in\u2026");
         try {
           var result = await window.puter.auth.signIn({ request_auth: true });
           if (result && result.success === false) throw result;
@@ -646,7 +404,7 @@ LOGIN_PAGE = r"""<!doctype html>
             } catch (_) {}
           }
 
-          showStatus("Finishing sign-in with Toren…");
+          showStatus("Saving token\u2026");
           var response = await fetch("/api/token", {
             method: "POST",
             headers: { "Content-Type": "application/json" },
@@ -655,7 +413,7 @@ LOGIN_PAGE = r"""<!doctype html>
           var data = {};
           try { data = await response.json(); } catch (_) {}
           if (!response.ok || !data.ok) {
-            throw { message: data.error || "Toren could not save the token. Check your terminal and try again." };
+            throw { message: data.error || "Could not save the token. Check your terminal and try again." };
           }
 
           done = true;
@@ -663,10 +421,10 @@ LOGIN_PAGE = r"""<!doctype html>
           hideError();
           btn.hidden = true;
           btn.disabled = true;
-          card.classList.add("done");
-          successTitle.textContent = username ? "Signed in as " + username : "Signed in to Puter";
+          lede.hidden = true;
+          successTitle.textContent = username ? "Signed in as " + username : "Signed in";
           successBox.hidden = false;
-          document.title = "Signed in · Toren CLI";
+          document.title = "Signed in";
           successBox.setAttribute("tabindex", "-1");
           successBox.focus();
         } catch (err) {
@@ -678,12 +436,6 @@ LOGIN_PAGE = r"""<!doctype html>
       }
 
       btn.addEventListener("click", beginSignIn);
-      btn.addEventListener("keydown", function (event) {
-        if (event.key === "Enter" || event.key === " ") {
-          event.preventDefault();
-          beginSignIn();
-        }
-      });
     })();
   </script>
 </body>
@@ -800,13 +552,6 @@ class _LoginHandler(BaseHTTPRequestHandler):
                 self._login_server.token_path,
             )
             self._send(200, "text/html; charset=utf-8", page.encode("utf-8"))
-            return
-        if parsed.path == "/favicon.svg":
-            self._send(
-                200,
-                "image/svg+xml; charset=utf-8",
-                FAVICON_SVG.encode("utf-8"),
-            )
             return
         if parsed.path == "/favicon.ico":
             self._send(204, "image/x-icon", b"")
