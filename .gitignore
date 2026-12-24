@@ -35,6 +35,12 @@ htmlcov/
 *.log
 *.tmp
 
+# Cloudflare Wrangler local state
+.wrangler/
+node_modules/
+.dev.vars
+.dev.vars.*
+
 # Editors and operating systems
 .DS_Store
 Thumbs.db
