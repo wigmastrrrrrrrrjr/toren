@@ -161,16 +161,14 @@ LOGIN_PAGE = r"""<!doctype html>
       color: var(--text);
       font-family: var(--sans);
       -webkit-font-smoothing: antialiased;
-      background:
-        radial-gradient(640px 420px at 50% 0%, rgba(255, 196, 84, 0.12), transparent 65%),
-        linear-gradient(160deg, #0d0c0a 0%, #080807 55%, #0b0907 100%);
+      background: #0a0908;
     }
     .card {
       width: min(420px, 100%);
       padding: 32px;
       border: 1px solid var(--border);
       border-radius: 14px;
-      background: linear-gradient(180deg, #15130f 0%, #100f0c 100%);
+      background: #12100d;
       box-shadow: 0 28px 70px rgba(0, 0, 0, 0.65);
     }
     h1 {
