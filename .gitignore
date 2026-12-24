@@ -1,4 +1,4 @@
-# Secrets and local credentials — never commit these
+# Secrets and local credentials: never commit these
 .env
 .env.*
 !.env.example
@@ -6,6 +6,7 @@
 *.key
 token
 token.txt
+.toren-token-*
 .puter/
 .credentials/
 credentials.json

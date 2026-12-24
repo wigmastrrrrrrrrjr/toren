@@ -1,8 +1,7 @@
 #!/usr/bin/env python3
 """Record demo/index.html to a GIF with headless Chromium.
 
-The demo is a scripted HTML/CSS/JS recreation of the Toren TUI. Each frame is
-rendered by seeking the page's deterministic timeline, captured over the Chrome
+Each frame is rendered by seeking the page timeline, captured over the Chrome
 DevTools Protocol, and assembled into a palette-optimized GIF with ffmpeg.
 
 Developer dependencies (not needed to run the CLI itself):

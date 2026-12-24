@@ -515,6 +515,7 @@ COMMANDS: list[tuple[str, str, str]] = [
     ("/thinking", "[on|off]", "toggle thinking details"),
     ("/clear", "", "clear transcript and start fresh"),
     ("/yes", "", "auto-approve tools for this session"),
+    ("/login", "", "sign in to Puter in your browser"),
     ("/exit", "", "quit toren"),
 ]
 
@@ -2435,6 +2436,19 @@ class TuiApp(Application):
         if cmd in ("/exit", "/quit"):
             self.quit()
             return
+        if cmd == "/login":
+            if self.running:
+                self._add_info(
+                    "cancel the current task before signing in",
+                    "warn",
+                    bottom=False,
+                )
+                return
+            if arg:
+                self._add_info("usage: /login", "warn")
+                return
+            self._start_login()
+            return
         if cmd == "/help":
             self.overlay = {"kind": "help", "scroll": 0}
             return
@@ -2679,6 +2693,33 @@ class TuiApp(Application):
         self._worker.start()
         self.invalidate()
 
+    def _start_login(self) -> None:
+        from toren_auth import login_puter
+
+        self.running = True
+        self.status = "opening Puter login in your browser"
+        self._active_thinking = None
+        self._active_assistant = None
+        self._last_tool = None
+        cancel = threading.Event()
+        self.cancel_event = cancel
+        emit = self._emit_factory()
+
+        def notify(kind, data):
+            emit(("login_event", kind, data))
+
+        def worker() -> None:
+            try:
+                login_puter(notify=notify, cancel_event=cancel)
+            except Exception as exc:
+                notify("error", {"message": f"{type(exc).__name__}: {exc}"})
+            finally:
+                emit(("task_done",))
+
+        self._worker = threading.Thread(target=worker, daemon=True)
+        self._worker.start()
+        self.invalidate()
+
     def _start_compact(self, extra: str) -> None:
         self.running = True
         self.status = "compacting conversation"
@@ -2875,6 +2916,46 @@ class TuiApp(Application):
                 and self.overlay.get("req") is req
             ):
                 self.overlay = None
+            return
+        if kind == "login_event":
+            event = str(item[1])
+            data = item[2] if isinstance(item[2], dict) else {}
+            if event == "opening":
+                url = str(data.get("url") or "")
+                if url:
+                    if data.get("browser"):
+                        self.status = "waiting for Puter sign-in in browser"
+                        self._add_info(
+                            f"Puter login opened in your browser: {url}",
+                            "info",
+                        )
+                    else:
+                        self.status = "waiting for Puter sign-in"
+                        self._add_info(
+                            f"open {url} in your browser to sign in with Puter",
+                            "info",
+                        )
+            elif event == "waiting":
+                self.status = "waiting for Puter sign-in"
+            elif event == "success":
+                username = str(data.get("username") or "")
+                path = str(data.get("path") or "")
+                text = (
+                    f"signed in to Puter as {username}"
+                    if username
+                    else "signed in to Puter"
+                )
+                if path:
+                    text += f" · token saved to {path} (mode 600)"
+                self._add_info(text, "ok")
+                self.status = ""
+            elif event == "cancelled":
+                self._add_info("Puter login cancelled · no token saved", "warn")
+                self.status = ""
+            elif event == "error":
+                message = str(data.get("message") or "unknown error")
+                self._add_info(f"Puter login failed · {message}", "error")
+                self.status = ""
             return
         if kind == "task_done":
             self._handle_task_done()

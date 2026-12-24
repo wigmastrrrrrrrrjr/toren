@@ -34,6 +34,8 @@ In scope:
   privileges and can access files your user can access.
 - The local proxy accepting or forwarding requests from other origins/hosts
   when bound to localhost.
+- The `toren login` callback server accepting cross-origin token posts or
+  exposing the token in URLs, logs, or output.
 
 Out of scope:
 
@@ -48,10 +50,11 @@ Out of scope:
 
 ## Handling secrets
 
-- Tokens belong in `PUTER_TOKEN` / `PUTER_AUTH_TOKEN` or
-  `~/.config/puter/token` with mode `0600`. Never commit them; `.gitignore`
-  excludes common token/config/session paths.
+- Tokens belong in `PUTER_TOKEN` / `PUTER_AUTH_TOKEN` or the token file
+  (`PUTER_TOKEN_FILE`, default `~/.config/puter/token`) with mode `0600`.
+  `toren login` writes the file with that mode. Never commit tokens;
+  `.gitignore` excludes common token, config, and session paths.
 - Session files under `~/.config/toren/sessions` may contain prompts, tool
   output, and file contents. Treat them as sensitive user data.
-- If you accidentally commit a token, revoke/rotate it immediately — deleting
+- If you accidentally commit a token, revoke/rotate it immediately. Deleting
   the commit is not enough once it has been pushed or copied.

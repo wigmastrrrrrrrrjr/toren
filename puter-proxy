@@ -3,18 +3,24 @@
 //
 // Bridges Puter's driver API to the OpenAI Chat Completions and Responses
 // APIs on a local port. No credentials live in this file:
-//   - token: PUTER_TOKEN or PUTER_AUTH_TOKEN env var,
-//            else ~/.config/puter/token (chmod 600)
+//   - token: PUTER_TOKEN or PUTER_AUTH_TOKEN env var, else
+//            PUTER_TOKEN_FILE or ~/.config/puter/token (chmod 600)
 //   - port:  PUTER_PROXY_PORT, default 8788, bound to 127.0.0.1
 
 import http from "node:http"
 import { readFileSync } from "node:fs"
 import { homedir } from "node:os"
-import { join } from "node:path"
+import { join, resolve } from "node:path"
 
 const PUTER_API = "https://api.puter.com/drivers/call"
 const PORT = Number(process.env.PUTER_PROXY_PORT || 8788)
-const TOKEN_FILE = join(homedir(), ".config", "puter", "token")
+const TOKEN_FILE = (() => {
+  const custom = process.env.PUTER_TOKEN_FILE
+  if (!custom) return join(homedir(), ".config", "puter", "token")
+  if (custom === "~") return homedir()
+  if (custom.startsWith("~/")) return resolve(join(homedir(), custom.slice(2)))
+  return resolve(custom)
+})()
 const ENV_NAMES = ["PUTER_TOKEN", "PUTER_AUTH_TOKEN"]
 
 const MODELS = [

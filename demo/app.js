@@ -1,9 +1,8 @@
-/* Toren CLI — scripted web recreation of the Tessera TUI.
+/* Toren CLI browser demo.
  *
- * The whole animation is a pure function of time: `render(t)` derives every
- * pixel from `t` (milliseconds). That makes the page pleasant to watch live
- * and frame-exact when recorded in headless Chromium by record_demo.py.
- * No network requests, model calls, or credentials are involved.
+ * The animation is a pure function of time: `render(t)` derives every frame
+ * from `t` in milliseconds. This keeps the live page and the frames recorded
+ * by record_demo.py in sync.
  */
 (() => {
   "use strict";

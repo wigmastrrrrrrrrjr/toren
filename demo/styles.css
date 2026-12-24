@@ -1,5 +1,4 @@
-/* Toren CLI — scripted web recreation of the Tessera TUI.
-   Everything is local: no fonts, scripts, or network requests are fetched. */
+/* Toren CLI browser demo styles. */
 
 :root {
   --amber: #ffd166;
@@ -172,16 +171,6 @@ body {
   letter-spacing: 0.025em;
   color: #958e83;
   pointer-events: none;
-}
-
-.window-meta {
-  margin-left: auto;
-  z-index: 1;
-  font-size: 10px;
-  letter-spacing: 0.085em;
-  text-transform: uppercase;
-  color: #615b52;
-  white-space: nowrap;
 }
 
 /* -- TUI shell ------------------------------------------------------------- */

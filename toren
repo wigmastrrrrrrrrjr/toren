@@ -12,7 +12,8 @@ Features:
   --continue, --resume, or the /sessions, /resume, /new slash commands.
 - Local Puter proxy (OpenAI Responses API), auto-started when it is down.
   Credentials come from the environment or ~/.config/puter/token, never from
-  this file.
+  this file. `toren login` (or `/login` in the TUI) opens a localhost page with
+  Puter.js, signs in through Puter, and saves the token.
 
 Standard library only (the optional local proxy uses Node.js 18+).
 """
@@ -3396,7 +3397,7 @@ def _tool_detail(args: dict) -> str:
 HELP_LINES = (
     "/exit /quit /clear /new [title] /sessions /resume [id|title]",
     "/rename <title> /delete <id> /compact [focus] /context",
-    "/thinking [on|off] /model [name] /yes /help",
+    "/thinking [on|off] /model [name] /yes /login /help",
 )
 
 
@@ -3453,7 +3454,41 @@ def prepare(args):
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(prog="toren", description="Toren CLI")
+    parser = argparse.ArgumentParser(
+        prog="toren",
+        description="Toren CLI",
+        epilog="Run `toren login` to sign in to Puter in a browser.",
+    )
+    subparsers = parser.add_subparsers(dest="command", metavar="command")
+    login_parser = subparsers.add_parser(
+        "login",
+        help="sign in to Puter in a browser and save the token",
+        description="Open a localhost page with Puter.js, sign in, and save the token.",
+    )
+    login_parser.add_argument(
+        "--port",
+        type=int,
+        default=0,
+        help="localhost port (default: a random free port)",
+    )
+    login_parser.add_argument(
+        "--timeout",
+        type=int,
+        default=300,
+        metavar="SECONDS",
+        help="seconds to wait for sign-in (default: 300)",
+    )
+    login_parser.add_argument(
+        "--no-browser",
+        action="store_true",
+        help="print the localhost URL instead of opening a browser",
+    )
+    login_parser.add_argument(
+        "--token-file",
+        metavar="PATH",
+        default=None,
+        help="token output path (default: PUTER_TOKEN_FILE or ~/.config/puter/token)",
+    )
     parser.add_argument("-m", "--model", default=None)
     parser.add_argument("-C", "--dir", default=None)
     parser.add_argument("-y", "--yes", action="store_true", help="auto-approve tool actions")
@@ -3478,6 +3513,16 @@ def main() -> int:
         help="resume a session by id or title",
     )
     args = parser.parse_args()
+
+    if args.command == "login":
+        from toren_auth import login_puter
+
+        return login_puter(
+            port=args.port,
+            open_browser=not args.no_browser,
+            timeout=args.timeout,
+            token_file=args.token_file,
+        )
 
     prepared = prepare(args)
     if prepared is None:
@@ -3596,6 +3641,11 @@ def main() -> int:
             continue
         if text == "/yes":
             STATE["auto_yes"] = True
+            continue
+        if text == "/login":
+            from toren_auth import login_puter
+
+            login_puter()
             continue
         if text == "/model" or text.startswith("/model "):
             parts = text.split()

@@ -1,4 +1,4 @@
-"""Tessera TUI — a small dependency-free terminal UI engine.
+"""Tessera TUI: a small dependency-free terminal UI engine.
 
 Layers:
   style.py    immutable SGR styles and colour compilation
