@@ -144,6 +144,16 @@ Toren works with OpenAI-compatible endpoints.
 
 When you pick an unconfigured provider in the TUI, Toren prompts for an API key and saves it locally in `~/.config/toren/config.json`.
 
+## Quota
+
+The Toren AI worker enforces a per-IP daily token limit (default 1 billion tokens/day). Toren reads the quota headers from every response and shows them in the TUI header bar and with `/context`:
+
+```
+quota: 45 / 1000000000 used (999999955 left) · resets 2026-12-25T00:00:00.000Z
+```
+
+When you're close to the limit, the bar turns amber, then red. The limit resets at UTC midnight.
+
 ## TUI
 
 When stdin and stdout are TTYs and `TOREN_PLAIN` is not `1`, Toren uses the full-screen TUI.

@@ -548,6 +548,7 @@ STATE: dict = {
     "cwd": os.getcwd(),
     "session": new_session_state(),
     "todos": [],
+    "quota": {"limit": 0, "used": 0, "remaining": 0, "reset": ""},
 }
 
 
@@ -1138,11 +1139,15 @@ class Prompt:
     def _status(self, w: int) -> str:
         left = "/help"
         name = os.path.basename(STATE["cwd"].rstrip("/")) or STATE["cwd"]
+        quota = STATE.get("quota") or {}
+        q_limit = quota.get("limit", 0)
+        q_remaining = quota.get("remaining", 0)
+        quota_str = f" \u00b7 quota: {q_remaining:,} / {q_limit:,} left" if q_limit > 0 else ""
         options = [
-            f"{STATE['model']}  \u00b7  {name}  \u00b7  {STATE['context']}% context left",
-            f"{name}  \u00b7  {STATE['context']}% context left",
-            f"{STATE['context']}% context left",
-            f"{STATE['context']}%",
+            f"{STATE['model']}  \u00b7  {name}  \u00b7  {STATE['context']}% context left{quota_str}",
+            f"{name}  \u00b7  {STATE['context']}% context left{quota_str}",
+            f"{STATE['context']}% context left{quota_str}",
+            f"{STATE['context']}%{quota_str}",
         ]
         right = options[-1]
         for option in options:
@@ -2663,6 +2668,19 @@ def _backoff_seconds(attempt: int, headers=None, body: str = "") -> float:
     return min(30.0, base + (attempt * 0.1))
 
 
+def _capture_quota(headers) -> None:
+    """Read per-IP quota headers from the worker and store in STATE."""
+    try:
+        limit = int(headers.get("x-toren-limit-tokens", "0") or "0")
+        used = int(headers.get("x-toren-used-tokens", "0") or "0")
+        remaining = int(headers.get("x-toren-remaining-tokens", "0") or "0")
+        reset = str(headers.get("x-toren-limit-reset", "") or "")
+        if limit > 0 or used > 0 or remaining > 0:
+            STATE["quota"] = {"limit": limit, "used": used, "remaining": remaining, "reset": reset}
+    except Exception:
+        pass
+
+
 def open_connection(base: str, timeout: int = 900):
     host, port, prefix, secure = parse_base(base)
     conn_cls = http.client.HTTPSConnection if secure else http.client.HTTPConnection
@@ -2682,8 +2700,9 @@ def raw_request(base: str, payload: dict, max_attempts: int = 5) -> dict:
                 request_headers("application/json"),
             )
             response = conn.getresponse()
-            body = response.read().decode(errors="replace")
             headers = response.headers
+            _capture_quota(headers)
+            body = response.read().decode(errors="replace")
         except Exception as exc:
             last_error = exc
             if attempt >= max_attempts:
@@ -2980,9 +2999,10 @@ def stream_request(base: str, payload: dict, cancel_event=None, max_attempts: in
                 request_headers("text/event-stream"),
             )
             response = conn.getresponse()
+            headers = response.headers
+            _capture_quota(headers)
             if response.status != 200:
                 body = response.read().decode(errors="replace")
-                headers = response.headers
                 try:
                     conn.close()
                 except Exception:
@@ -2995,6 +3015,7 @@ def stream_request(base: str, payload: dict, cancel_event=None, max_attempts: in
                 raise RuntimeError(f"proxy returned {response.status}: {body[:400]}")
 
             # 200: stream events. No retry after this point to avoid duplicate output.
+            _capture_quota(headers)
             if cancel_event is None:
                 for raw in response:
                     line = raw.decode(errors="replace").strip()
@@ -4095,11 +4116,21 @@ def main() -> int:
                 save_session(history)
             continue
         if text == "/context":
-            print(
+            quota = STATE.get("quota") or {}
+            q_limit = quota.get("limit", 0)
+            q_used = quota.get("used", 0)
+            q_remaining = quota.get("remaining", 0)
+            q_reset = quota.get("reset", "")
+            msg = (
                 f"{DIM}{STATE['tokens']:,} / {STATE['limit']:,} estimated tokens"
                 f" \u00b7 {STATE['context']}% left"
-                f" \u00b7 {STATE['compactions']} compaction(s){RESET}"
+                f" \u00b7 {STATE['compactions']} compaction(s)"
             )
+            if q_limit > 0:
+                msg += f" \u00b7 quota: {q_used:,} / {q_limit:,} used ({q_remaining:,} left)"
+                if q_reset:
+                    msg += f" \u00b7 resets {q_reset}"
+            print(msg + f"{RESET}")
             continue
         if text == "/thinking" or text.startswith("/thinking "):
             parts = text.split()

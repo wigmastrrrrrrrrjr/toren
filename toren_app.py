@@ -1215,8 +1215,21 @@ class TuiApp(Application):
             right.append(("\u2591" * (bar_w - filled), BAR_EMPTY))
             label = f" {ctx_left}% left" if avail >= 48 else f" {ctx_left}%"
             right.append((label, MUTED if ctx_left > 20 else WARN))
-        else:
-            right.append((f"{ctx_left}%", MUTED if ctx_left > 20 else WARN))
+        quota = state.get("quota") or {}
+        q_limit = quota.get("limit", 0)
+        q_remaining = quota.get("remaining", 0)
+        if q_limit > 0 and avail >= 66:
+            q_used = quota.get("used", 0)
+            q_pct = max(0, min(100, int(round(q_used * 100 / q_limit)))) if q_limit else 0
+            q_bar_w = 6
+            q_filled = int(round(q_pct * q_bar_w / 100))
+            q_style = ACCENT_PLAIN if q_pct < 75 else (WARN if q_pct < 92 else ERROR)
+            right.append(("   ", TEXT))
+            right.append(("█" * q_filled, q_style))
+            right.append(("░" * (q_bar_w - q_filled), BAR_EMPTY))
+            right.append((f" {q_remaining:,} left", MUTED if q_remaining > q_limit * 0.25 else WARN))
+        elif q_limit > 0:
+            right.append((f"Q:{q_remaining:,}/{q_limit:,}", MUTED if q_remaining > q_limit * 0.25 else WARN))
         rw = sum(text_width(t) for t, _ in right)
         budget = max(0, avail - rw - 2)
 
@@ -2724,12 +2737,21 @@ class TuiApp(Application):
             return
         if cmd == "/context":
             state = self.state
-            self._add_info(
+            quota = state.get("quota") or {}
+            q_limit = quota.get("limit", 0)
+            q_used = quota.get("used", 0)
+            q_remaining = quota.get("remaining", 0)
+            q_reset = quota.get("reset", "")
+            msg = (
                 f"{int(state.get('tokens', 0)):,} / {int(state.get('limit', 0)):,}"
                 f" estimated tokens \u00b7 {state.get('context', 100)}% left"
-                f" \u00b7 {state.get('compactions', 0)} compaction(s)",
-                "info",
+                f" \u00b7 {state.get('compactions', 0)} compaction(s)"
             )
+            if q_limit > 0:
+                msg += f" \u00b7 quota: {q_used:,} / {q_limit:,} used ({q_remaining:,} left)"
+                if q_reset:
+                    msg += f" \u00b7 resets {q_reset}"
+            self._add_info(msg, "info")
             return
         if cmd == "/thinking":
             parts = arg.split()
