@@ -3449,6 +3449,7 @@ def run_turn(base: str, history: list[dict], prompt_text: str, model: str) -> No
         "content": [{"type": "input_text", "text": prompt_text}],
     }
     history.append(user_item)
+    STATE["_auto_continues"] = 0
     while True:
         maybe_compact(base, history, model)
         payload = build_payload(history, model)
@@ -3516,6 +3517,18 @@ def run_turn(base: str, history: list[dict], prompt_text: str, model: str) -> No
         _commit_assistant_items(history, assistant_items)
         if not calls:
             refresh_context(history, model)
+            todos = STATE.get("todos") or []
+            pending = [t for t in todos if isinstance(t, dict) and t.get("status") != "completed"]
+            auto = STATE.get("_auto_continues", 0)
+            if pending and auto < 3 and (visible.strip() or assistant_items):
+                STATE["_auto_continues"] = auto + 1
+                history.append({
+                    "type": "message",
+                    "role": "user",
+                    "content": [{"type": "input_text", "text": "continue if you have any work to finish"}],
+                })
+                continue
+            STATE["_auto_continues"] = 0
             return
         for index, item in enumerate(calls):
             name = item.get("name", "tool")
@@ -3646,6 +3659,7 @@ def run_turn_events(
         "content": [{"type": "input_text", "text": prompt_text}],
     }
     history.append(user_item)
+    STATE["_auto_continues"] = 0
 
     def notify(ok, detail):
         emit(("info", ok, detail))
@@ -3712,6 +3726,18 @@ def run_turn_events(
         _commit_assistant_items(history, assistant_items)
         if not calls:
             refresh_context(history, model)
+            todos = STATE.get("todos") or []
+            pending = [t for t in todos if isinstance(t, dict) and t.get("status") != "completed"]
+            auto = STATE.get("_auto_continues", 0)
+            if pending and auto < 3 and (visible.strip() or assistant_items):
+                STATE["_auto_continues"] = auto + 1
+                history.append({
+                    "type": "message",
+                    "role": "user",
+                    "content": [{"type": "input_text", "text": "continue if you have any work to finish"}],
+                })
+                continue
+            STATE["_auto_continues"] = 0
             return
 
         cancelled = False
