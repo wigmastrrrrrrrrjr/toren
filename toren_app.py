@@ -13,6 +13,7 @@ import queue
 import re
 import threading
 import time
+import urllib.parse
 import webbrowser
 from dataclasses import dataclass, field
 
@@ -1467,6 +1468,30 @@ class TuiApp(Application):
             self._draw_help(screen, ov)
         elif kind == "picker":
             self._draw_picker(screen, ov)
+        elif kind == "prompt":
+            self._draw_prompt(screen, ov)
+
+    def _draw_prompt(self, screen: Screen, ov: dict) -> None:
+        cols, rows = screen.cols, screen.rows
+        title = str(ov.get("title") or "Input")
+        label = str(ov.get("label") or "")
+        value = str(ov.get("value") or "")
+        hint = str(ov.get("hint") or "enter confirm · esc cancel")
+        w = min(cols, max(30, min(84, cols - 4)))
+        inner = w - 4
+        label_lines = wrap_text(label, inner) if label else []
+        h = 6 + min(4, len(label_lines))
+        x = max(0, (cols - w) // 2)
+        y = max(0, (rows - h) // 2)
+        draw_panel(screen, x, y, w, h, AMBER, title, ACCENT)
+        row = y + 1
+        for line in label_lines[:4]:
+            screen.put(x + 2, row, truncate_cells(line, inner), MUTED, inner)
+            row += 1
+        shown = truncate_left(value, max(1, inner - 2))
+        screen.put_spans(x + 2, row, [(shown, TEXT), ("\u258c", ACCENT)], inner)
+        screen.hline(x + 2, row + 1, inner, RULE)
+        screen.put(x + 2, row + 2, truncate_cells(hint, inner), FAINT, inner)
 
     def _draw_picker(self, screen: Screen, ov: dict) -> None:
         cols, rows = screen.cols, screen.rows
@@ -2297,6 +2322,8 @@ class TuiApp(Application):
             self._handle_help_key(event)
         elif kind == "picker":
             self._handle_picker_key(event)
+        elif kind == "prompt":
+            self._handle_prompt_key(event)
 
     def _handle_approval_key(self, event: KeyEvent) -> None:
         ov = self.overlay
@@ -2332,6 +2359,43 @@ class TuiApp(Application):
         req.event.set()
         self.overlay = None
         self.invalidate()
+
+    def _handle_prompt_key(self, event: KeyEvent) -> None:
+        ov = self.overlay
+        if not ov or ov.get("kind") != "prompt":
+            return
+        if event.name in ("escape", "ctrl_c"):
+            self.overlay = None
+            self.invalidate()
+            return
+        if event.name == "enter":
+            value = str(ov.get("value") or "")
+            cb = ov.get("on_submit")
+            self.overlay = None
+            if callable(cb):
+                cb(value)
+            self.invalidate()
+            return
+        if event.name == "backspace":
+            value = str(ov.get("value") or "")
+            if event.ctrl or event.alt:
+                value = value.rstrip()
+                value = value[: value.rfind(" ") + 1] if " " in value else ""
+            else:
+                value = value[:-1]
+            ov["value"] = value
+            self.invalidate()
+            return
+        if event.name in ("ctrl_u", "ctrl_w"):
+            ov["value"] = ""
+            self.invalidate()
+            return
+        if event.name == "text" and not event.ctrl and not event.alt:
+            clean = "".join(ch for ch in event.text if ch >= " ")
+            if clean:
+                ov["value"] = str(ov.get("value") or "") + clean
+                self.invalidate()
+            return
 
     def _handle_help_key(self, event: KeyEvent) -> None:
         ov = self.overlay
@@ -2435,6 +2499,43 @@ class TuiApp(Application):
                 self._activate_picker(ov, items)
             return
 
+    def _provider_is_local(self, base: str) -> bool:
+        try:
+            host = urllib.parse.urlparse(base).hostname or ""
+        except Exception:
+            host = ""
+        return host in ("127.0.0.1", "localhost", "::1", "0.0.0.0")
+
+    def _provider_is_open(self, name: str, base: str) -> bool:
+        lower_name = (name or "").strip().lower()
+        lower_base = (base or "").strip().lower()
+        if "toren-ai.csomeone301.workers.dev" in lower_base:
+            return True
+        if lower_name == "toren ai":
+            return True
+        return False
+
+    def _finish_provider_select(self, item: dict, name: str, base: str, api_key: str = "") -> None:
+        api_key = str(api_key or "").strip()
+        self.state["api_key"] = api_key
+        self.core_base = base
+        self.state["base"] = base
+        provider_record = {"name": name, "base": base, "api_key": api_key}
+        if item.get("model"):
+            provider_record["model"] = item.get("model")
+        self.core.upsert_provider(provider_record)
+        self.core.set_active_provider(name, base, api_key, str(item.get("model") or ""))
+        models = self.core.ensure_proxy(base) or self.models
+        self.models[:] = models
+        if self.models and self.state.get("model") not in self.models:
+            self.state["model"] = item.get("model") or self.models[0]
+        if self.history:
+            self.core.save_session(self.history, notify=self._session_notify)
+        msg = f"provider · {name} ({base})"
+        if api_key:
+            msg += " · API key saved"
+        self._add_info(msg, "ok")
+
     def _activate_picker(self, ov: dict, items: list) -> None:
         mode = ov.get("mode")
         selected = max(0, min(ov.get("selected", 0), len(items) - 1))
@@ -2454,18 +2555,20 @@ class TuiApp(Application):
                 self.overlay = None
                 self._add_info("provider has no base URL. Use /provider add <name> <base_url> [api_key] in plain mode.", "warn")
                 return
+            saved_key = str(item.get("api_key") or "")
+            needs_key = (not saved_key) and (not self._provider_is_local(base)) and (not self._provider_is_open(name, base))
+            if needs_key:
+                self.overlay = {
+                    "kind": "prompt",
+                    "title": "API key",
+                    "label": f"Enter API key for {name}. Leave empty to continue without a key.",
+                    "hint": "enter save · esc cancel",
+                    "value": "",
+                    "on_submit": lambda value, item=item, name=name, base=base: self._finish_provider_select(item, name, base, value),
+                }
+                return
             self.overlay = None
-            self.state["api_key"] = str(item.get("api_key") or "")
-            self.core_base = base
-            self.state["base"] = base
-            self.core.set_active_provider(name, base, self.state.get("api_key", ""), item.get("model", ""))
-            models = self.core.ensure_proxy(base) or self.models
-            self.models[:] = models
-            if self.models and self.state.get("model") not in self.models:
-                self.state["model"] = item.get("model") or self.models[0]
-            if self.history:
-                self.core.save_session(self.history, notify=self._session_notify)
-            self._add_info(f"provider \u00b7 {name} ({base})", "ok")
+            self._finish_provider_select(item, name, base, saved_key)
             return
         sess = items[selected]
         sid = str(sess.get("id") or "")
@@ -2719,15 +2822,21 @@ class TuiApp(Application):
                 if match is None:
                     self._add_info(f"unknown provider: {arg}. Use /provider to browse, or /provider add <name> <base_url> [api_key].", "error")
                     return
-                self.state["api_key"] = str(match.get("api_key") or "")
-                self.core_base = match["base"]
-                self.state["base"] = match["base"]
-                self.core.set_active_provider(match["name"], match["base"], self.state.get("api_key",""), match.get("model",""))
-                models = self.core.ensure_proxy(self.core_base) or self.models
-                self.models[:] = models
-                if self.models and self.state.get("model") not in self.models:
-                    self.state["model"] = match.get("model") or self.models[0]
-                self._add_info(f"provider · {match['name']} ({match['base']})", "ok")
+                name = match.get("name", "provider")
+                base = str(match.get("base") or "")
+                saved_key = str(match.get("api_key") or "")
+                needs_key = (not saved_key) and (not self._provider_is_local(base)) and (not self._provider_is_open(name, base))
+                if needs_key:
+                    self.overlay = {
+                        "kind": "prompt",
+                        "title": "API key",
+                        "label": f"Enter API key for {name}. Leave empty to continue without a key.",
+                        "hint": "enter save · esc cancel",
+                        "value": "",
+                        "on_submit": lambda value, item=match, name=name, base=base: self._finish_provider_select(item, name, base, value),
+                    }
+                    return
+                self._finish_provider_select(match, name, base, saved_key)
                 return
             self.overlay = {
                 "kind": "picker",
