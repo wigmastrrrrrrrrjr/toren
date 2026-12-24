@@ -44,9 +44,11 @@ toren login
 Toren starts a temporary web server on `127.0.0.1`, opens
 `http://localhost:<port>/` in your browser, and waits while you sign in. The
 page loads Puter.js from `https://js.puter.com/v2/` and shows a button that
-opens Puter's sign-in window. After you authenticate, the page sends the token
-to the local server over loopback. Toren saves it to `~/.config/puter/token`
-with mode `0600` and stops the temporary server.
+opens Puter's sign-in window. In that window, click Log In or choose Google,
+Microsoft, or Apple. If you do not have a Puter account, you can create one
+there. After you authenticate, the page sends the token to the local server
+over loopback. Toren saves it to `~/.config/puter/token` with mode `0600` and
+stops the temporary server.
 
 Options for `toren login`:
 

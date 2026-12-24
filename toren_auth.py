@@ -291,11 +291,11 @@ LOGIN_PAGE = r"""<!doctype html>
 <body>
   <main class="card" id="card" aria-labelledby="title">
     <h1 id="title">Sign in with Puter</h1>
-    <p class="lede" id="lede">Use your Puter account to continue.</p>
+    <p class="lede" id="lede">Click below, then log in or sign up in the Puter window.</p>
 
     <button class="signin" id="signin" type="button" autofocus>
       <span class="ring" aria-hidden="true"></span>
-      <span class="label" id="signin-label">Sign in with Puter</span>
+      <span class="label" id="signin-label">Continue with Puter</span>
     </button>
 
     <div class="status" id="status" hidden role="status" aria-live="polite">
@@ -332,7 +332,7 @@ LOGIN_PAGE = r"""<!doctype html>
         busy = value;
         btn.disabled = value;
         btn.classList.toggle("loading", value);
-        btnLabel.textContent = value ? "Waiting for Puter\u2026" : "Sign in with Puter";
+        btnLabel.textContent = value ? "Waiting for Puter\u2026" : "Continue with Puter";
       }
 
       function showStatus(text) {
@@ -386,7 +386,7 @@ LOGIN_PAGE = r"""<!doctype html>
           return;
         }
         setBusy(true);
-        showStatus("Opening sign-in\u2026");
+        showStatus("Complete sign-in in the Puter window\u2026");
         try {
           var result = await window.puter.auth.signIn({ request_auth: true });
           if (result && result.success === false) throw result;
