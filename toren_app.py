@@ -2669,6 +2669,35 @@ class TuiApp(Application):
             return
         if cmd == "/provider":
             if arg:
+                parts = arg.split(maxsplit=3)
+                sub = parts[0].lower()
+                if sub in ("list", "ls"):
+                    cfg = self.core.load_config()
+                    providers = self.core.load_providers(cfg)
+                    if not providers:
+                        self._add_info("no saved providers. use /provider add <name> <base_url> [api_key]", "info")
+                    else:
+                        for p in providers:
+                            self._add_info(f"{p.get('name')}  {p.get('base')}", "info")
+                    return
+                if sub == "catalog":
+                    self._add_info(f"{len(self.core.PROVIDER_CATALOG)} built-in providers. Open /provider picker to browse.", "info")
+                    return
+                if sub == "add" and len(parts) >= 3:
+                    name = parts[1]
+                    rest = parts[2].split()
+                    base_url = rest[0]
+                    api_key = rest[1] if len(rest) > 1 else ""
+                    self.core.upsert_provider({"name": name, "base": base_url, "api_key": api_key})
+                    self._add_info(f"saved provider: {name}", "ok")
+                    return
+                if sub == "remove" and len(parts) >= 2:
+                    self.core.remove_provider(parts[1])
+                    self._add_info(f"removed provider: {parts[1]}", "ok")
+                    return
+                if sub == "use" and len(parts) >= 2:
+                    arg = parts[1]
+                # use by name
                 cfg = self.core.load_config()
                 providers = self.core.load_providers(cfg)
                 match = None
@@ -2682,7 +2711,7 @@ class TuiApp(Application):
                             match = {"name": name, "base": base}
                             break
                 if match is None:
-                    self._add_info(f"unknown provider: {arg}. Use /provider to browse.", "error")
+                    self._add_info(f"unknown provider: {arg}. Use /provider to browse, or /provider add <name> <base_url> [api_key].", "error")
                     return
                 self.state["api_key"] = str(match.get("api_key") or "")
                 self.core_base = match["base"]

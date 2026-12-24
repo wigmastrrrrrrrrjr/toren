@@ -246,6 +246,10 @@ Type these in the composer, or at the plain prompt.
 | `/rename <title>` | Rename the current session |
 | `/delete [id]` | Delete a saved session; with no id, opens the picker in TUI |
 | `/model [name]` | Switch model; with no name, opens the picker or lists models |
+| `/provider [name]` | Switch provider; with no name, opens the provider picker |
+| `/provider add <name> <base_url> [api_key]` | Save a custom OpenAI-compatible provider |
+| `/provider remove <name>` | Remove a saved provider |
+| `/provider list` | List saved providers |
 | `/compact [focus]` | Summarise older context, optionally with a focus |
 | `/context` | Show estimated tokens, percent left, and compaction count |
 | `/thinking [on\|off]` | Show or hide thinking details |
