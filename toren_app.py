@@ -1527,7 +1527,7 @@ class TuiApp(Application):
 
         list_start = y + 3
         available_rows = max(1, (y + h - 2) - list_start)
-        item_rows = 2 if mode == "sessions" else 1
+        item_rows = 2 if mode in ("sessions", "providers") else 1
         vis = max(1, available_rows // item_rows)
         top = ov.get("top", 0)
         if selected < top:
@@ -1555,6 +1555,8 @@ class TuiApp(Application):
                 item = items[i]
                 row1 = list_start + slot * 2
                 row2 = row1 + 1
+                if row2 >= y + h - 2:
+                    break
                 is_sel = i == selected
                 if mode == "providers":
                     name = str(item.get("name") or "")
@@ -1608,6 +1610,8 @@ class TuiApp(Application):
                 if i >= total:
                     break
                 row = list_start + slot
+                if row >= y + h - 2:
+                    break
                 name = items[i]
                 is_sel = i == selected
                 active = name == active_model
@@ -1649,8 +1653,10 @@ class TuiApp(Application):
                         " \u2191\u2193 select \u00b7 enter resume \u00b7 ctrl+d delete"
                         " \u00b7 ctrl+n new \u00b7 esc "
                     )
+            elif mode == "providers":
+                hint = " ↑↓ select · enter use provider · type to filter · esc "
             else:
-                hint = " \u2191\u2193 select \u00b7 enter use model \u00b7 esc "
+                hint = " ↑↓ select · enter use model · esc "
             counter = f" {selected + 1}/{total} " if total else ""
             room = max(1, w - 4 - text_width(counter))
             screen.put_spans(x + 2, fy, [(hint, FAINT)], room)
