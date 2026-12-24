@@ -2568,7 +2568,7 @@ def is_user_message(item: dict) -> bool:
 def build_payload(history: list[dict], model: str) -> dict:
     return {
         "model": model,
-        "instructions": SYSTEM.format(cwd=STATE["cwd"]),
+        "instructions": SYSTEM.replace("{cwd}", STATE["cwd"]),
         "input": history,
         "tools": TOOLS,
         "tool_choice": "auto",
