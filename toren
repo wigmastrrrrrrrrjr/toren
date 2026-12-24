@@ -60,7 +60,10 @@ INSTALL_URL = (
 )
 INSTALL_COMMAND = f"curl -fsSL {INSTALL_URL} | bash"
 
-DEFAULT_PROXY = os.environ.get("PUTER_PROXY_URL", "http://127.0.0.1:8788/v1")
+DEFAULT_PROXY = os.environ.get(
+    "TOREN_PROXY_URL",
+    os.environ.get("PUTER_PROXY_URL", "https://toren-ai.csomeone301.workers.dev/v1"),
+)
 CONFIG_PATH = os.path.expanduser(
     os.environ.get("TOREN_CONFIG") or "~/.config/toren/config.json"
 )
@@ -2338,16 +2341,21 @@ def find_split(history: list[dict]) -> int:
     return candidate
 
 
+def open_connection(base: str, timeout: int = 900):
+    host, port, prefix, secure = parse_base(base)
+    conn_cls = http.client.HTTPSConnection if secure else http.client.HTTPConnection
+    return conn_cls(host, port, timeout=timeout), prefix
+
+
 def raw_request(base: str, payload: dict) -> dict:
     """POST a non-streaming Responses request and return the parsed response."""
-    host, port = parse_base(base)
-    conn = http.client.HTTPConnection(host, port, timeout=900)
+    conn, prefix = open_connection(base)
     try:
         conn.request(
             "POST",
-            "/v1/responses",
+            prefix + "/v1/responses",
             json.dumps(payload),
-            {"Content-Type": "application/json", "Accept": "application/json"},
+            request_headers("application/json"),
         )
         response = conn.getresponse()
         body = response.read().decode(errors="replace")
@@ -2485,21 +2493,39 @@ def maybe_compact(
 # ---------------------------------------------------------------------------
 
 
+def request_headers(accept: str) -> dict[str, str]:
+    headers = {
+        "Content-Type": "application/json",
+        "Accept": accept,
+        "User-Agent": "toren/" + VERSION,
+    }
+    key = str(STATE.get("api_key") or "").strip()
+    if key:
+        headers["Authorization"] = "Bearer " + key
+    return headers
+
+
 def fetch_models(base: str) -> list[str]:
+    url = base.rstrip("/") + "/models"
+    req = urllib.request.Request(url, headers=request_headers("application/json"))
     try:
-        with urllib.request.urlopen(base.rstrip("/") + "/models", timeout=10) as r:
+        with urllib.request.urlopen(req, timeout=15) as r:
             data = json.load(r)
-            return [m["id"] for m in data.get("data", [])]
+            return [m["id"] for m in data.get("data", []) if isinstance(m, dict) and m.get("id")]
     except Exception:
         return []
 
 
-def parse_base(base: str) -> tuple[str, str]:
+def parse_base(base: str) -> tuple[str, int, str, bool]:
     raw = base.rstrip("/")
     if raw.endswith("/v1"):
         raw = raw[:-3]
     u = urlparse(raw)
-    return u.hostname or "127.0.0.1", str(u.port or 80)
+    scheme = (u.scheme or "http").lower()
+    host = u.hostname or "127.0.0.1"
+    port = u.port or (443 if scheme == "https" else 80)
+    prefix = (u.path or "").rstrip("/")
+    return host, port, prefix, scheme == "https"
 
 
 def find_proxy_bin() -> str | None:
@@ -2529,8 +2555,8 @@ def proxy_log_tail(lines: int = 6) -> list[str]:
 
 def start_proxy(base: str) -> bool:
     """Start puter-proxy detached and wait until it answers. Local bases only."""
-    host, port = parse_base(base)
-    if host not in LOCAL_HOSTS:
+    host, port, _prefix, secure = parse_base(base)
+    if secure or host not in LOCAL_HOSTS:
         return False
     binary = find_proxy_bin()
     if not binary:
@@ -2580,19 +2606,19 @@ def ensure_proxy(base: str) -> list[str]:
     models = fetch_models(base)
     if models:
         return models
-    start_proxy(base)
-    return fetch_models(base)
+    if start_proxy(base):
+        return fetch_models(base)
+    return []
 
 
 def stream_request(base: str, payload: dict, cancel_event=None):
-    host, port = parse_base(base)
-    conn = http.client.HTTPConnection(host, port, timeout=900)
+    conn, prefix = open_connection(base)
     try:
         conn.request(
             "POST",
-            "/v1/responses",
+            prefix + "/v1/responses",
             json.dumps(payload),
-            {"Content-Type": "application/json", "Accept": "text/event-stream"},
+            request_headers("text/event-stream"),
         )
         response = conn.getresponse()
         if response.status != 200:
@@ -3412,12 +3438,20 @@ def prepare(args):
     cfg = load_config()
     base = (
         args.proxy
+        or os.environ.get("TOREN_PROXY_URL")
         or os.environ.get("PUTER_PROXY_URL")
         or cfg.get("proxy")
         or DEFAULT_PROXY
     )
     STATE["cwd"] = os.path.abspath(args.dir or os.getcwd())
     STATE["auto_yes"] = args.yes
+    STATE["api_key"] = (
+        getattr(args, "api_key", None)
+        or os.environ.get("TOREN_API_KEY")
+        or os.environ.get("PUTER_API_KEY")
+        or cfg.get("api_key")
+        or ""
+    )
     STATE["limit"] = int(
         args.context_limit
         or os.environ.get("PUTER_CONTEXT_LIMIT")
@@ -3440,7 +3474,7 @@ def prepare(args):
             print(f"{DIM}puter-proxy not found; set PUTER_PROXY_BIN or install it.{RESET}")
         return None
 
-    model = args.model or cfg.get("model") or "deepseek-v4.1-flash-1017"
+    model = args.model or cfg.get("model") or os.environ.get("TOREN_MODEL") or "deepseek/deepseek-v4.1-flash-1214-free"
     if model not in models:
         model = models[0]
     STATE["model"] = model
@@ -3527,6 +3561,11 @@ def main() -> int:
     parser.add_argument("-C", "--dir", default=None)
     parser.add_argument("-y", "--yes", action="store_true", help="auto-approve tool actions")
     parser.add_argument("--proxy", default=None)
+    parser.add_argument(
+        "--api-key",
+        default=None,
+        help="Bearer token for the proxy/API (or TOREN_API_KEY)",
+    )
     parser.add_argument(
         "--context-limit",
         type=int,

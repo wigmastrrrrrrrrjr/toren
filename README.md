@@ -138,20 +138,27 @@ PUTER_TOKEN="..." toren
 toren
 ```
 
-At startup Toren requests the model list from the proxy. If the proxy is local
-and not running, Toren starts `puter-proxy` in the background on
-`127.0.0.1:8788`, logs to `/tmp/puter-proxy.log`, and waits for it to respond.
-You can start the proxy yourself instead:
+By default Toren uses the Toren AI worker endpoint. Set `TOREN_API_KEY` if the
+endpoint requires a bearer token:
+
+```bash
+export TOREN_API_KEY="your-proxy-token"
+toren
+```
+
+To use the local Puter proxy instead:
+
+```bash
+toren --proxy http://127.0.0.1:8788/v1
+```
+
+If the selected proxy is local and not running, Toren starts `puter-proxy` in
+the background on `127.0.0.1:8788`, logs to `/tmp/puter-proxy.log`, and waits
+for it to respond. You can also start it yourself:
 
 ```bash
 puter-proxy
 node puter-proxy
-```
-
-To use another endpoint:
-
-```bash
-toren --proxy https://my-responses-endpoint.example/v1
 ```
 
 ## CLI options
@@ -169,10 +176,10 @@ usage: toren update [-h] [--bin-dir DIR] [--force]
 
 | Option | Description |
 | --- | --- |
-| `-m, --model NAME` | Model id from the proxy's `/v1/models` list. Default is the config `model` or `deepseek-v4.1-flash-1017`. |
+| `-m, --model NAME` | Model id from the `/v1/models` list. Default is the config `model`, `TOREN_MODEL`, or `deepseek/deepseek-v4.1-flash-1214-free`. |
 | `-C, --dir DIR` | Working directory for tools and the TUI. Default is the current directory. |
 | `-y, --yes` | Approve tool actions for this run without prompting. |
-| `--proxy URL` | Proxy base URL. Overrides `PUTER_PROXY_URL` and config `proxy`. |
+| `--proxy URL` | API/proxy base URL. Overrides env and config. |
 | `--context-limit N` | Context window in tokens. Default is `393216` or `PUTER_CONTEXT_LIMIT`. |
 | `-c, --continue` | Resume the most recent saved session. |
 | `--resume SESSION` | Resume a session by id or title. |
@@ -326,7 +333,8 @@ default.
 | `PUTER_TOKEN`, `PUTER_AUTH_TOKEN` | `puter-proxy` | Puter token |
 | `PUTER_TOKEN_FILE` | `toren login`, `puter-proxy` | Override the token file path |
 | `PUTER_PROXY_PORT` | `puter-proxy` | Listen port, default `8788` on `127.0.0.1` |
-| `PUTER_PROXY_URL` | `toren` | Proxy base URL, default `http://127.0.0.1:8788/v1` |
+| `TOREN_PROXY_URL` | `toren` | API/proxy base URL, default `https://toren-ai.csomeone301.workers.dev/v1` |
+| `PUTER_PROXY_URL` | `toren` | Legacy alias for `TOREN_PROXY_URL` |
 | `PUTER_PROXY_BIN` | `toren` | Explicit `puter-proxy` path for auto-start |
 | `PUTER_PROXY_LOG` | `toren` | Proxy log path, default `/tmp/puter-proxy.log` |
 | `PUTER_CONTEXT_LIMIT` | `toren` | Context window, default `393216` |
@@ -335,6 +343,8 @@ default.
 | `TOREN_CONFIG` | `toren` | Override config path |
 | `TOREN_SESSIONS_DIR` | `toren` | Override sessions directory |
 | `TOREN_PLAIN` | `toren` | Set to `1` to force plain mode |
+| `TOREN_API_KEY` | `toren` | Bearer token sent to the configured API/proxy |
+| `TOREN_MODEL` | `toren` | Default model id |
 | `NO_COLOR` | `toren login` | Disable ANSI color in login output |
 
 ## Proxy and models
