@@ -2,5 +2,12 @@ name = "toren-ai"
 main = "src/index.js"
 compatibility_date = "2026-12-24"
 
+[vars]
+ALLOWED_ORIGIN = "https://toren-ai.csomeone301.workers.dev"
+
+[[kv_namespaces]]
+binding = "LIMITS"
+id = "1dd5ee08237c49f6a7ea27a9b2b0b49c"
+
 [observability]
 enabled = true
