@@ -54,7 +54,7 @@ if _HERE not in sys.path:
 # Configuration and palette
 # ---------------------------------------------------------------------------
 
-VERSION = "0.1.0"
+VERSION = "1.0.1"
 INSTALL_URL = (
     "https://github.com/wigmastrrrrrrrrjr/toren/releases/latest/download/install.sh"
 )
