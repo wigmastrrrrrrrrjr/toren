@@ -71,8 +71,8 @@ const LANDING_HTML = `<!doctype html>
       <p class="eyebrow">OpenAI-compatible proxy</p>
       <h1>Toren AI</h1>
       <p>
-        A Cloudflare Worker proxy for AI API requests, built by the toren AI team.
-        It forwards <code>/v1/*</code> requests to the configured upstream.
+        A free, OpenAI-compatible AI proxy built by the toren AI team.
+        Anyone can use it to get started right away.
       </p>
       <div class="label">Example</div>
       <pre><code>curl https://&lt;your-worker&gt;/v1/chat/completions \\
@@ -89,8 +89,7 @@ const LANDING_HTML = `<!doctype html>
 </html>`;
 
 function corsHeaders(request, env) {
-  const origin = new URL(request.url).origin;
-  const allowed = String(env.ALLOWED_ORIGIN || origin).trim() || origin;
+  const allowed = String(env.ALLOWED_ORIGIN || "*").trim() || "*";
   return {
     "access-control-allow-origin": allowed,
     "access-control-allow-methods": "GET, POST, OPTIONS",

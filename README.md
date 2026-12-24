@@ -138,13 +138,14 @@ PUTER_TOKEN="..." toren
 toren
 ```
 
-By default Toren uses the Toren AI worker endpoint. Set `TOREN_API_KEY` if the
-endpoint requires a bearer token:
+By default Toren uses the Toren AI worker endpoint, so you can start right away:
 
 ```bash
-export TOREN_API_KEY="your-proxy-token"
 toren
 ```
+
+If the endpoint requires a bearer token, set `TOREN_API_KEY` (or pass
+`--api-key`).
 
 To use the local Puter proxy instead:
 
