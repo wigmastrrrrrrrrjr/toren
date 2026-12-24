@@ -13,6 +13,7 @@ import queue
 import re
 import threading
 import time
+import webbrowser
 from dataclasses import dataclass, field
 
 from tessera import (
@@ -510,6 +511,7 @@ COMMANDS: list[tuple[str, str, str]] = [
     ("/rename", "<title>", "name the current session"),
     ("/delete", "[id]", "delete a saved session"),
     ("/model", "[name]", "switch model (picker without args)"),
+    ("/provider", "[name]", "switch provider (picker without args)"),
     ("/compact", "[focus]", "summarise older context"),
     ("/context", "", "show context usage"),
     ("/thinking", "[on|off]", "toggle thinking details"),
@@ -1346,6 +1348,16 @@ class TuiApp(Application):
         screen.put_spans(box_x + 1, y, hints, budget)
         if right:
             screen.put_spans(box_x + box_w - 1 - rw, y, right, rw)
+        # TOS link at bottom row
+        tos_y = y + 1
+        self._tos_hit = None
+        if tos_y < screen.rows:
+            tos_text = "By using Toren you accept the Terms of Service"
+            tw = text_width(tos_text)
+            tx = box_x + max(0, (box_w - tw) // 2)
+            if tx + tw <= box_x + box_w:
+                screen.put_spans(tx, tos_y, [(tos_text, AMBER_DIM)], tw)
+                self._tos_hit = (tos_y, tx, tx + tw)
 
     def _palette_items(self) -> list[tuple[str, str, str]]:
         text = self.input_text
@@ -1411,6 +1423,27 @@ class TuiApp(Application):
         query = ov.get("query", "").strip().lower()
         if mode == "models":
             return [m for m in self.models if query in m.lower()]
+        if mode == "providers":
+            cfg = self.core.load_config()
+            saved = self.core.load_providers(cfg)
+            items = []
+            seen = set()
+            for p in saved:
+                name = str(p.get("name") or "")
+                key = name.lower()
+                seen.add(key)
+                label = f"{name}  ·  {p.get('base','')}"
+                if query and query not in label.lower():
+                    continue
+                items.append({"name": name, "base": p.get("base",""), "api_key": p.get("api_key",""), "model": p.get("model",""), "saved": True})
+            for name, base in self.core.PROVIDER_CATALOG:
+                if name.lower() in seen:
+                    continue
+                label = f"{name}  ·  {base}"
+                if query and query not in label.lower():
+                    continue
+                items.append({"name": name, "base": base, "api_key": "", "model": "", "saved": False})
+            return items
         sessions = self.core.list_sessions(limit=None)
         if query:
             sessions = [
@@ -1453,6 +1486,13 @@ class TuiApp(Application):
             count = max(1, min(7, max_vis, total if total else 3))
             h = min(rows, 5 + count)
             title = "Model"
+        elif mode == "providers":
+            w = min(cols, max(24, min(96, cols - 4)))
+            max_h = rows if rows < 9 else rows - 2
+            max_vis = max(1, (max_h - 5) // 2)
+            count = max(1, min(8, max_vis, total if total else 3))
+            h = min(rows, 5 + count * 2)
+            title = "Provider"
         else:
             w = min(cols, max(24, min(88, cols - 4)))
             max_h = rows if rows < 9 else rows - 2
@@ -1500,20 +1540,34 @@ class TuiApp(Application):
         if total == 0:
             if mode == "sessions":
                 msg = "no sessions match" if query else "no saved sessions yet"
+            elif mode == "providers":
+                msg = "no providers match" if query else "no providers available"
             else:
                 msg = "no models match"
             screen.put(x + 4, list_start, msg, FAINT, max(4, w - 8))
-        elif mode == "sessions":
+        elif mode in ("sessions", "providers"):
             active_id = str(self.state.get("session", {}).get("id") or "")
+            active_provider = str(self.core.load_config().get("active_provider") or "")
             for slot in range(vis):
                 i = top + slot
                 if i >= total:
                     break
-                sess = items[i]
+                item = items[i]
                 row1 = list_start + slot * 2
                 row2 = row1 + 1
                 is_sel = i == selected
-                active = str(sess.get("id") or "") == active_id
+                if mode == "providers":
+                    name = str(item.get("name") or "")
+                    base = str(item.get("base") or "")
+                    saved = item.get("saved")
+                    active = name == active_provider or (not active_provider and base == self.core_base)
+                    title_text = name
+                    meta_text = base + ("  [saved]" if saved else "  [catalog]")
+                else:
+                    sess = item
+                    active = str(sess.get("id") or "") == active_id
+                    title_text = one_line(str(sess.get("title") or "untitled"))
+                    meta_text = ""
                 if is_sel:
                     screen.fill(x + 1, row1, w - 2, 2, " ", Style(bg=SEL_BG))
                     marker_style = on_bg(ACCENT_PLAIN, SEL_BG)
@@ -1523,10 +1577,8 @@ class TuiApp(Application):
                     marker_style = ACCENT_PLAIN if active else FAINT
                     title_style = Style(fg=255, bold=True) if active else TEXT
                     meta_style = FAINT
-                marker = "\u25cf" if active else " "
-                title_txt = truncate_cells(
-                    one_line(sess.get("title") or "untitled"), max(6, w - 6)
-                )
+                marker = "●" if active else " "
+                title_txt = truncate_cells(one_line(title_text), max(6, w - 6))
                 screen.put_spans(
                     x + 2,
                     row1,
@@ -1535,15 +1587,19 @@ class TuiApp(Application):
                 )
                 self._overlay_hits[row1] = ("pick", i)
                 self._overlay_hits[row2] = ("pick", i)
-                age = self.core.human_age(sess.get("updated"))
-                sid = str(sess.get("id") or "?")
-                cwd_name = os.path.basename(str(sess.get("cwd") or "").rstrip("/"))
-                count = len(sess.get("history") or [])
-                parts = [sid, age]
-                if cwd_name:
-                    parts.append(cwd_name)
-                parts.append(f"{count} items")
-                meta = truncate_cells("  \u00b7  ".join(parts), max(6, w - 6))
+                if mode == "providers":
+                    meta = truncate_cells(one_line(meta_text), max(6, w - 6))
+                else:
+                    sess = item
+                    age = self.core.human_age(sess.get("updated"))
+                    sid = str(sess.get("id") or "?")
+                    cwd_name = os.path.basename(str(sess.get("cwd") or "").rstrip("/"))
+                    count = len(sess.get("history") or [])
+                    parts = [sid, age]
+                    if cwd_name:
+                        parts.append(cwd_name)
+                    parts.append(f"{count} items")
+                    meta = truncate_cells("  ·  ".join(parts), max(6, w - 6))
                 screen.put_spans(x + 4, row2, [(meta, meta_style)], w - 6)
         else:
             active_model = str(self.state.get("model") or "")
@@ -2148,6 +2204,15 @@ class TuiApp(Application):
                             self._activate_picker(ov, items)
                 self.invalidate()
                 return
+            tos = getattr(self, "_tos_hit", None)
+            if tos is not None:
+                ty, tx1, tx2 = tos
+                if event.y == ty and tx1 <= event.x < tx2:
+                    try:
+                        webbrowser.open("https://toren-ai.csomeone301.workers.dev/tos")
+                    except Exception:
+                        pass
+                    return
             palette_hit = self._palette_hits.get(event.y)
             if palette_hit is not None:
                 items = self._palette_items()
@@ -2375,6 +2440,27 @@ class TuiApp(Application):
                 self.core.save_session(self.history, notify=self._session_notify)
             self._add_info(f"model \u00b7 {name}", "ok")
             return
+        if mode == "providers":
+            item = items[selected]
+            name = item.get("name", "provider")
+            base = str(item.get("base") or "").strip()
+            if not base:
+                self.overlay = None
+                self._add_info("provider has no base URL. Use /provider add <name> <base_url> [api_key] in plain mode.", "warn")
+                return
+            self.overlay = None
+            self.state["api_key"] = str(item.get("api_key") or "")
+            self.core_base = base
+            self.state["base"] = base
+            self.core.set_active_provider(name, base, self.state.get("api_key", ""), item.get("model", ""))
+            models = self.core.ensure_proxy(base) or self.models
+            self.models[:] = models
+            if self.models and self.state.get("model") not in self.models:
+                self.state["model"] = item.get("model") or self.models[0]
+            if self.history:
+                self.core.save_session(self.history, notify=self._session_notify)
+            self._add_info(f"provider \u00b7 {name} ({base})", "ok")
+            return
         sess = items[selected]
         sid = str(sess.get("id") or "")
         if ov.get("delete_mode"):
@@ -2580,6 +2666,44 @@ class TuiApp(Application):
                     "flash": "",
                     "delete_mode": False,
                 }
+            return
+        if cmd == "/provider":
+            if arg:
+                cfg = self.core.load_config()
+                providers = self.core.load_providers(cfg)
+                match = None
+                for p in providers:
+                    if p.get("name","").lower() == arg.lower():
+                        match = p
+                        break
+                if match is None:
+                    for name, base in self.core.PROVIDER_CATALOG:
+                        if name.lower() == arg.lower() and base:
+                            match = {"name": name, "base": base}
+                            break
+                if match is None:
+                    self._add_info(f"unknown provider: {arg}. Use /provider to browse.", "error")
+                    return
+                self.state["api_key"] = str(match.get("api_key") or "")
+                self.core_base = match["base"]
+                self.state["base"] = match["base"]
+                self.core.set_active_provider(match["name"], match["base"], self.state.get("api_key",""), match.get("model",""))
+                models = self.core.ensure_proxy(self.core_base) or self.models
+                self.models[:] = models
+                if self.models and self.state.get("model") not in self.models:
+                    self.state["model"] = match.get("model") or self.models[0]
+                self._add_info(f"provider · {match['name']} ({match['base']})", "ok")
+                return
+            self.overlay = {
+                "kind": "picker",
+                "mode": "providers",
+                "query": "",
+                "selected": 0,
+                "top": 0,
+                "confirm": None,
+                "flash": "",
+                "delete_mode": False,
+            }
             return
         self._add_info(f"unknown command \u00b7 {cmd} \u00b7 type /help", "error")
 

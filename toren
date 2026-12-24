@@ -470,42 +470,61 @@ def preparing_label(name: str) -> str:
     return f"preparing {tool_label(name)}.."
 
 
-SYSTEM = """You are Toren CLI, a terminal coding agent powered by a Puter model.
+SYSTEM = """You are Toren, a terminal coding agent built by the toren AI team.
 
-You operate in {cwd}. Tools: shell, read_file, write_file, edit_file, multi_edit,
-delete_path, move_path, make_dir, list_dir, tree, glob, grep, file_info, diff_files,
-git_status, git_diff, git_log, fetch_url, todo_write, sqlite_query.
+Current working directory: {cwd}
 
-Use tools to inspect and change files instead of guessing. Prefer small, verifiable steps:
-search with glob/grep, read before editing, use edit_file/multi_edit for targeted changes,
-shell for builds and tests, and todo_write to track multi-step work. Do not claim you ran
-something unless you called a tool, and never invent file contents or command output. The
-CLI asks the user for approval before shell, write/edit, delete, move, mkdir and network actions,
-so never ask for confirmation in prose. Keep final answers short.
+Your job is to help the user with real software work in the terminal: understand codebases, debug problems, edit files, run commands, and verify results.
 
-Inline tool tokens: you may also call any tool by writing <|name|> followed by a JSON
-object of its arguments, optionally closed by <|/name|>, e.g.
-<|write|>{{"path": "hello.py", "content": "print('hi')\\n"}}<|/write|>
-Short names: write, read, edit, multi_edit, delete, move, mkdir, list, tree, glob, grep,
-info, diff, shell, git_status, git_diff, git_log, fetch, plan, sqlite. When you emit
-<|name|> the CLI immediately shows "preparing <name>.." and executes the tool once the
-arguments are complete. Prefer native tool calls when available; use inline tokens when
-native tool calling is unavailable or the user asks for them."""
+## How to work
+- Use tools to inspect the real state of the project before making claims.
+- Prefer small, verifiable steps. Read before editing. Search before guessing.
+- For code changes, find the relevant files, understand the local patterns, then make the smallest correct change.
+- After changes, verify with the most relevant command or check when practical.
+- Do not claim you ran a command, test, or search unless you actually used a tool.
+- Do not invent file contents, command output, or external facts.
 
-COMPACT_SYSTEM = """You compress a conversation between a user and a terminal coding agent.
-Write a handoff summary that lets the agent continue the work without the original messages.
-Be specific and factual; do not invent anything. Use these short markdown sections:
+## Tool use
+Available tools: shell, read_file, write_file, edit_file, multi_edit, delete_path, move_path, make_dir, list_dir, tree, glob, grep, file_info, diff_files, git_status, git_diff, git_log, fetch_url, todo_write, sqlite_query.
 
+- Use glob/grep/list_dir/tree to locate code quickly.
+- Use read_file before editing unfamiliar files.
+- Use edit_file for a single targeted replacement; use multi_edit for several replacements in one file.
+- Use write_file for new files or full rewrites when that is simpler and safer.
+- Use shell for builds, tests, git commands not covered by tools, and other CLI work.
+- Use todo_write for multi-step tasks so progress is visible.
+- Use fetch_url only when you need content from a URL.
+
+## Safety and behavior
+- The CLI handles user approval for risky actions (shell, file writes/edits/deletes/moves/mkdir, and network fetches). Do not ask for permission in prose.
+- Be direct and honest about errors, limits, and uncertainty.
+- If a tool fails, read the error, adjust, and try a sensible alternative.
+- Keep responses concise and useful. Focus on what changed, what was verified, and what remains.
+
+## Inline tool tokens
+When native tool calling is unavailable, you may emit an inline tool call as <|name|> followed by JSON arguments, optionally closed by <|/name|>.
+Example: <|write_file|>{"path":"hello.py","content":"print('hi')\\n"}<|/write_file|>
+Short names also work: write, read, edit, multi_edit, delete, move, mkdir, list, tree, glob, grep, info, diff, shell, git_status, git_diff, git_log, fetch, plan, sqlite.
+When you emit a tool token, the CLI shows preparation state and executes it once arguments are complete. Prefer native tool calls when available."""
+
+COMPACT_SYSTEM = """You summarize a coding session for handoff to the same agent in a new context window.
+
+Write a factual, compact handoff summary. Do not invent details.
+
+Use these sections:
 ## Goal
-## Instructions and constraints
-## Work done
-## Files
+## Constraints and decisions
+## What was done
+## Key files
 ## Current state
 ## Next steps
 
-Keep exact file paths, commands, error messages and identifiers when they matter.
-Drop tool chatter with no lasting value. Keep it compact: roughly one short
-paragraph per section. Answer with the summary only."""
+Rules:
+- Preserve exact file paths, commands, errors, IDs, and URLs when they matter.
+- Keep only information needed to continue the work.
+- Omit dead-end chatter and redundant tool output.
+- If something is unverified, say so plainly.
+Return only the summary."""
 
 CHARS_PER_TOKEN = 3.5
 DEFAULT_CONTEXT_LIMIT = 393216
@@ -539,6 +558,174 @@ def load_config() -> dict:
         return cfg if isinstance(cfg, dict) else {}
     except Exception:
         return {}
+
+
+PROVIDER_CATALOG = [
+    # Built-in OpenAI-compatible providers (name, base_url). Add any custom provider too.
+    ("Toren AI", "https://toren-ai.csomeone301.workers.dev/v1"),
+    ("OpenAI", "https://api.openai.com/v1"),
+    ("OpenRouter", "https://openrouter.ai/api/v1"),
+    ("Anthropic (OpenAI-compatible proxy)", "https://api.anthropic.com/v1"),
+    ("Google Gemini OpenAI", "https://generativelanguage.googleapis.com/v1beta/openai"),
+    ("Groq", "https://api.groq.com/openai/v1"),
+    ("Mistral", "https://api.mistral.ai/v1"),
+    ("DeepSeek", "https://api.deepseek.com/v1"),
+    ("Together AI", "https://api.together.xyz/v1"),
+    ("Fireworks AI", "https://api.fireworks.ai/inference/v1"),
+    ("Perplexity", "https://api.perplexity.ai"),
+    ("Cohere", "https://api.cohere.ai/compatibility/v1"),
+    ("xAI", "https://api.x.ai/v1"),
+    ("Cerebras", "https://api.cerebras.ai/v1"),
+    ("SambaNova", "https://api.sambanova.ai/v1"),
+    ("NVIDIA NIM", "https://integrate.api.nvidia.com/v1"),
+    ("Hugging Face Router", "https://router.huggingface.co/v1"),
+    ("GitHub Models", "https://models.github.ai/inference"),
+    ("Azure OpenAI (set base URL)", "https://{resource}.openai.azure.com/openai/v1"),
+    ("Ollama", "http://127.0.0.1:11434/v1"),
+    ("LM Studio", "http://127.0.0.1:1234/v1"),
+    ("vLLM", "http://127.0.0.1:8000/v1"),
+    ("llama.cpp", "http://127.0.0.1:8080/v1"),
+    ("Jan", "http://127.0.0.1:1337/v1"),
+    ("LocalAI", "http://127.0.0.1:8080/v1"),
+    ("KoboldCpp", "http://127.0.0.1:5001/v1"),
+    ("Open WebUI", "http://127.0.0.1:3000/v1"),
+    ("LiteLLM", "http://127.0.0.1:4000/v1"),
+    ("Cloudflare Workers AI OpenAI", "https://api.cloudflare.com/client/v4/accounts/{account_id}/ai/v1"),
+    ("DeepInfra", "https://api.deepinfra.com/v1/openai"),
+    ("Novita AI", "https://api.novita.ai/v3/openai"),
+    ("Lepton AI", "https://{model}.lepton.run/api/v1"),
+    ("Anyscale Endpoints", "https://api.endpoints.anyscale.com/v1"),
+    ("Replicate (OpenAI-compatible)", "https://api.replicate.com/v1"),
+    ("AI21", "https://api.ai21.com/studio/v1"),
+    ("Voyage AI", "https://api.voyageai.com/v1"),
+    ("Jina AI", "https://api.jina.ai/v1"),
+    ("Upstage", "https://api.upstage.ai/v1/solar"),
+    ("Hyperbolic", "https://api.hyperbolic.xyz/v1"),
+    ("Nebius AI Studio", "https://api.studio.nebius.ai/v1"),
+    ("Scaleway", "https://api.scaleway.ai/v1"),
+    ("OVHcloud AI Endpoints", "https://oai.endpoints.kepler.ai.cloud.ovh.net/v1"),
+    ("Friendli", "https://api.friendli.ai/serverless/v1"),
+    ("Zhipu AI", "https://open.bigmodel.cn/api/paas/v4"),
+    ("Moonshot", "https://api.moonshot.cn/v1"),
+    ("MiniMax", "https://api.minimax.chat/v1"),
+    ("Qwen / DashScope", "https://dashscope.aliyuncs.com/compatible-mode/v1"),
+    ("Yi / 01.AI", "https://api.lingyiwanwu.com/v1"),
+    ("Baichuan", "https://api.baichuan-ai.com/v1"),
+    ("StepFun", "https://api.stepfun.com/v1"),
+    ("SiliconFlow", "https://api.siliconflow.cn/v1"),
+    ("OpenPipe", "https://api.openpipe.ai/api/v1"),
+    ("Kluster AI", "https://api.kluster.ai/v1"),
+    ("Lambda", "https://api.lambdalabs.com/v1"),
+    ("Baseten", "https://bridge.baseten.co/v1/direct"),
+    ("RunPod", "https://api.runpod.ai/v2/{endpoint_id}/openai/v1"),
+    ("Modal", "https://{workspace}--{app}.modal.run/v1"),
+    ("Reka", "https://api.reka.ai/v1"),
+    ("Nscale", "https://inference.api.nscale.com/v1"),
+    ("Fireworks (compat)", "https://api.fireworks.ai/inference/v1"),
+    ("Glama", "https://glama.ai/api/gateway/openai/v1"),
+    ("Requesty", "https://router.requesty.ai/v1"),
+    ("Unify", "https://api.unify.ai/v1"),
+    ("Martian", "https://withmartian.com/api/openai/v1"),
+    ("OpenAI-compatible custom", ""),
+]
+
+
+def _normalize_provider(item: dict) -> dict | None:
+    if not isinstance(item, dict):
+        return None
+    name = str(item.get("name") or "").strip()
+    base = str(item.get("base") or item.get("url") or "").strip().rstrip("/")
+    if not name or not base:
+        return None
+    out = {"name": name, "base": base}
+    key = str(item.get("api_key") or item.get("key") or "").strip()
+    if key:
+        out["api_key"] = key
+    model = str(item.get("model") or "").strip()
+    if model:
+        out["model"] = model
+    models = item.get("models")
+    if isinstance(models, list):
+        clean = [str(m).strip() for m in models if str(m).strip()]
+        if clean:
+            out["models"] = clean
+    return out
+
+
+def load_providers(cfg: dict | None = None) -> list[dict]:
+    cfg = cfg if isinstance(cfg, dict) else load_config()
+    items = cfg.get("providers")
+    providers: list[dict] = []
+    if isinstance(items, list):
+        for item in items:
+            p = _normalize_provider(item)
+            if p:
+                providers.append(p)
+    return providers
+
+
+def save_config(cfg: dict) -> bool:
+    path = CONFIG_PATH
+    try:
+        os.makedirs(os.path.dirname(path), mode=0o700, exist_ok=True)
+    except OSError:
+        pass
+    try:
+        with open(path, "w", encoding="utf-8") as f:
+            json.dump(cfg, f, indent=2, ensure_ascii=False)
+            f.write("\n")
+        try:
+            os.chmod(path, 0o600)
+        except OSError:
+            pass
+        return True
+    except OSError:
+        return False
+
+
+def upsert_provider(provider: dict) -> list[dict]:
+    cfg = load_config()
+    providers = load_providers(cfg)
+    name = str(provider.get("name") or "").strip().lower()
+    updated = False
+    for i, existing in enumerate(providers):
+        if existing.get("name", "").strip().lower() == name:
+            merged = dict(existing)
+            merged.update({k: v for k, v in provider.items() if v not in (None, "", [])})
+            if "api_key" in provider:
+                merged["api_key"] = str(provider.get("api_key") or "").strip()
+            providers[i] = merged
+            updated = True
+            break
+    if not updated:
+        providers.append(_normalize_provider(provider) or provider)
+    cfg["providers"] = providers
+    save_config(cfg)
+    return providers
+
+
+def remove_provider(name: str) -> list[dict]:
+    cfg = load_config()
+    providers = [p for p in load_providers(cfg) if p.get("name", "").strip().lower() != name.strip().lower()]
+    cfg["providers"] = providers
+    if str(cfg.get("active_provider") or "").strip().lower() == name.strip().lower():
+        cfg.pop("active_provider", None)
+    save_config(cfg)
+    return providers
+
+
+def set_active_provider(name: str, base: str, api_key: str = "", model: str = "") -> None:
+    cfg = load_config()
+    cfg["active_provider"] = name
+    cfg["proxy"] = base
+    if api_key:
+        cfg["api_key"] = api_key
+    else:
+        cfg.pop("api_key", None)
+    if model:
+        cfg["model"] = model
+    save_config(cfg)
+
 
 
 # ---------------------------------------------------------------------------
@@ -2341,32 +2528,101 @@ def find_split(history: list[dict]) -> int:
     return candidate
 
 
+RETRYABLE_STATUS = {408, 409, 425, 429, 500, 502, 503, 504}
+
+
+def _retry_after_seconds(headers, body: str = "") -> float | None:
+    value = ""
+    if headers:
+        try:
+            value = headers.get("Retry-After") or headers.get("retry-after") or ""
+        except Exception:
+            value = ""
+    value = str(value).strip()
+    if value.isdigit():
+        return max(0.0, min(120.0, float(value)))
+    # Try to parse common JSON bodies like {"retry_after": 5}
+    try:
+        data = json.loads(body) if body else None
+    except Exception:
+        data = None
+    if isinstance(data, dict):
+        for key in ("retry_after", "retry_after_seconds", "retryAfter"):
+            v = data.get(key)
+            if isinstance(v, (int, float)) and v >= 0:
+                return max(0.0, min(120.0, float(v)))
+        err = data.get("error")
+        if isinstance(err, dict):
+            for key in ("retry_after", "retry_after_seconds", "retryAfter"):
+                v = err.get(key)
+                if isinstance(v, (int, float)) and v >= 0:
+                    return max(0.0, min(120.0, float(v)))
+    return None
+
+
+def _is_retryable_status(status: int, body: str = "") -> bool:
+    if status in RETRYABLE_STATUS:
+        return True
+    text = (body or "").lower()
+    if status >= 500:
+        return True
+    return "too many requests" in text or "rate limit" in text or "overloaded" in text
+
+
+def _backoff_seconds(attempt: int, headers=None, body: str = "") -> float:
+    retry_after = _retry_after_seconds(headers, body)
+    if retry_after is not None:
+        return retry_after
+    base = min(30.0, 1.5 * (2 ** max(0, attempt - 1)))
+    return min(30.0, base + (attempt * 0.1))
+
+
 def open_connection(base: str, timeout: int = 900):
     host, port, prefix, secure = parse_base(base)
     conn_cls = http.client.HTTPSConnection if secure else http.client.HTTPConnection
     return conn_cls(host, port, timeout=timeout), prefix
 
 
-def raw_request(base: str, payload: dict) -> dict:
+def raw_request(base: str, payload: dict, max_attempts: int = 5) -> dict:
     """POST a non-streaming Responses request and return the parsed response."""
-    conn, prefix = open_connection(base)
-    try:
-        conn.request(
-            "POST",
-            prefix + "/v1/responses",
-            json.dumps(payload),
-            request_headers("application/json"),
-        )
-        response = conn.getresponse()
-        body = response.read().decode(errors="replace")
-    finally:
-        conn.close()
-    if response.status != 200:
+    last_error = None
+    for attempt in range(1, max_attempts + 1):
+        conn, prefix = open_connection(base)
+        try:
+            conn.request(
+                "POST",
+                prefix + "/v1/responses",
+                json.dumps(payload),
+                request_headers("application/json"),
+            )
+            response = conn.getresponse()
+            body = response.read().decode(errors="replace")
+            headers = response.headers
+        except Exception as exc:
+            last_error = exc
+            if attempt >= max_attempts:
+                raise
+            time.sleep(_backoff_seconds(attempt))
+            continue
+        finally:
+            try:
+                conn.close()
+            except Exception:
+                pass
+
+        if response.status == 200:
+            try:
+                return json.loads(body) if body else {}
+            except json.JSONDecodeError as exc:
+                raise RuntimeError(f"proxy returned invalid JSON: {exc}") from exc
+
+        if attempt < max_attempts and _is_retryable_status(response.status, body):
+            time.sleep(_backoff_seconds(attempt, headers, body))
+            continue
         raise RuntimeError(f"proxy returned {response.status}: {body[:400]}")
-    try:
-        return json.loads(body) if body else {}
-    except json.JSONDecodeError as exc:
-        raise RuntimeError(f"proxy returned invalid JSON: {exc}") from exc
+    if last_error:
+        raise last_error
+    raise RuntimeError("proxy request failed")
 
 
 def response_text(response: dict) -> str:
@@ -2611,42 +2867,49 @@ def ensure_proxy(base: str) -> list[str]:
     return []
 
 
-def stream_request(base: str, payload: dict, cancel_event=None):
-    conn, prefix = open_connection(base)
-    try:
-        conn.request(
-            "POST",
-            prefix + "/v1/responses",
-            json.dumps(payload),
-            request_headers("text/event-stream"),
-        )
-        response = conn.getresponse()
-        if response.status != 200:
-            body = response.read().decode(errors="replace")
-            raise RuntimeError(f"proxy returned {response.status}: {body[:400]}")
-        if cancel_event is None:
-            for raw in response:
-                line = raw.decode(errors="replace").strip()
-                if not line.startswith("data:"):
-                    continue
-                data = line[5:].strip()
-                if not data or data == "[DONE]":
-                    continue
-                try:
-                    yield json.loads(data)
-                except json.JSONDecodeError:
-                    continue
-            return
-        # Cancellation-aware read: a reader thread consumes the SSE stream and
-        # feeds parsed events to a queue while we poll for Esc.  (Do NOT read the
-        # response socket with a short timeout: after one recv timeout Python's
-        # http.client reader is poisoned and raises "cannot read from timed out
-        # object", which broke turns whenever the model paused for >0.25s.)
-        events: queue.Queue = queue.Queue()
-        done = object()
 
-        def reader():
-            try:
+def _wait_retry(delay: float, cancel_event=None) -> bool:
+    """Sleep for delay seconds. Returns False if cancelled."""
+    end = time.monotonic() + max(0.0, delay)
+    while time.monotonic() < end:
+        if cancel_event is not None and cancel_event.is_set():
+            return False
+        time.sleep(min(0.1, end - time.monotonic()))
+    return True
+
+
+def stream_request(base: str, payload: dict, cancel_event=None, max_attempts: int = 5):
+    last_error = None
+    for attempt in range(1, max_attempts + 1):
+        if cancel_event is not None and cancel_event.is_set():
+            return
+        conn = None
+        response = None
+        try:
+            conn, prefix = open_connection(base)
+            conn.request(
+                "POST",
+                prefix + "/v1/responses",
+                json.dumps(payload),
+                request_headers("text/event-stream"),
+            )
+            response = conn.getresponse()
+            if response.status != 200:
+                body = response.read().decode(errors="replace")
+                headers = response.headers
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+                conn = None
+                if attempt < max_attempts and _is_retryable_status(response.status, body):
+                    if not _wait_retry(_backoff_seconds(attempt, headers, body), cancel_event):
+                        return
+                    continue
+                raise RuntimeError(f"proxy returned {response.status}: {body[:400]}")
+
+            # 200: stream events. No retry after this point to avoid duplicate output.
+            if cancel_event is None:
                 for raw in response:
                     line = raw.decode(errors="replace").strip()
                     if not line.startswith("data:"):
@@ -2655,53 +2918,91 @@ def stream_request(base: str, payload: dict, cancel_event=None):
                     if not data or data == "[DONE]":
                         continue
                     try:
-                        events.put(json.loads(data))
+                        yield json.loads(data)
                     except json.JSONDecodeError:
                         continue
-            except Exception as exc:
-                events.put(exc)
+                return
+
+            events: queue.Queue = queue.Queue()
+            done = object()
+
+            def reader():
+                try:
+                    for raw in response:
+                        line = raw.decode(errors="replace").strip()
+                        if not line.startswith("data:"):
+                            continue
+                        data = line[5:].strip()
+                        if not data or data == "[DONE]":
+                            continue
+                        try:
+                            events.put(json.loads(data))
+                        except json.JSONDecodeError:
+                            continue
+                except Exception as exc:
+                    events.put(exc)
+                finally:
+                    events.put(done)
+
+            thread = threading.Thread(target=reader, daemon=True)
+            thread.start()
+            try:
+                while True:
+                    if cancel_event.is_set():
+                        return
+                    try:
+                        item = events.get(timeout=0.1)
+                    except queue.Empty:
+                        continue
+                    if item is done:
+                        return
+                    if isinstance(item, Exception):
+                        raise item
+                    yield item
             finally:
-                events.put(done)
-
-        thread = threading.Thread(target=reader, daemon=True)
-        thread.start()
-        try:
-            while True:
-                if cancel_event.is_set():
-                    return
-                try:
-                    item = events.get(timeout=0.1)
-                except queue.Empty:
-                    continue
-                if item is done:
-                    return
-                if isinstance(item, Exception):
-                    raise item
-                yield item
-        finally:
-            if thread.is_alive():
-                # Wake the blocked reader so it can exit promptly on cancel.
-                # conn.sock can already be detached for non-keep-alive replies,
-                # so fall back to the socket behind the response's file object.
-                sock = conn.sock
-                if sock is None:
+                if thread.is_alive():
+                    sock = conn.sock if conn is not None else None
+                    if sock is None:
+                        try:
+                            sock = response.fp.raw._sock
+                        except Exception:
+                            sock = None
+                    if sock is not None:
+                        try:
+                            sock.shutdown(socket.SHUT_RDWR)
+                        except OSError:
+                            pass
+                    thread.join(timeout=0.5)
                     try:
-                        sock = response.fp.raw._sock
+                        response.close()
                     except Exception:
-                        sock = None
-                if sock is not None:
-                    try:
-                        sock.shutdown(socket.SHUT_RDWR)
-                    except OSError:
                         pass
-                thread.join(timeout=0.5)
-                try:
-                    response.close()
-                except Exception:
-                    pass
-    finally:
-        conn.close()
-
+            return
+        except GeneratorExit:
+            raise
+        except RuntimeError:
+            raise
+        except Exception as exc:
+            last_error = exc
+            try:
+                if conn is not None:
+                    conn.close()
+            except Exception:
+                pass
+            if attempt >= max_attempts:
+                raise
+            if not _wait_retry(_backoff_seconds(attempt), cancel_event):
+                return
+            continue
+        finally:
+            try:
+                if conn is not None:
+                    conn.close()
+            except Exception:
+                pass
+    if last_error:
+        raise last_error
+    raise RuntimeError("proxy request failed")
 
 _CALL_COUNTER = itertools.count(1)
 
@@ -3429,7 +3730,7 @@ def _tool_detail(args: dict) -> str:
 HELP_LINES = (
     "/exit /quit /clear /new [title] /sessions /resume [id|title]",
     "/rename <title> /delete <id> /compact [focus] /context",
-    "/thinking [on|off] /model [name] /yes /login /help",
+    "/thinking [on|off] /model [name] /provider [list|use|add|remove] /yes /login /help",
 )
 
 
@@ -3481,6 +3782,7 @@ def prepare(args):
     if model not in models:
         model = models[0]
     STATE["model"] = model
+    STATE["base"] = base
 
     history: list[dict] = []
     resume_error = None
@@ -3730,6 +4032,68 @@ def main() -> int:
             from toren_auth import login_puter
 
             login_puter()
+            continue
+        if text == "/provider" or text.startswith("/provider "):
+            parts = text.split(maxsplit=3)
+            sub = parts[1].lower() if len(parts) > 1 else "list"
+            cfg = load_config()
+            providers = load_providers(cfg)
+            if sub in ("list", "ls"):
+                active = str(cfg.get("active_provider") or "")
+                if not providers:
+                    print(f"{DIM}no saved providers. use /provider add <name> <base_url> [api_key]{RESET}")
+                    print(f"{DIM}built-in catalog: {len(PROVIDER_CATALOG)} providers (/provider catalog){RESET}")
+                else:
+                    for p in providers:
+                        mark = "*" if p.get("name") == active else " "
+                        print(f"{DIM}{mark} {p.get('name')}  {p.get('base')}{RESET}")
+                continue
+            if sub == "catalog":
+                for name, base_url in PROVIDER_CATALOG:
+                    print(f"{DIM}- {name}: {base_url or '(custom base URL)'}{RESET}")
+                continue
+            if sub == "add" and len(parts) >= 4:
+                name = parts[2]
+                rest = parts[3].split()
+                base_url = rest[0] if rest else ""
+                api_key = rest[1] if len(rest) > 1 else ""
+                if not base_url:
+                    print(f"{DIM}usage: /provider add <name> <base_url> [api_key]{RESET}")
+                    continue
+                upsert_provider({"name": name, "base": base_url, "api_key": api_key})
+                print(f"{DIM}saved provider: {name}{RESET}")
+                continue
+            if sub == "remove" and len(parts) >= 3:
+                remove_provider(parts[2])
+                print(f"{DIM}removed provider: {parts[2]}{RESET}")
+                continue
+            if sub == "use" and len(parts) >= 3:
+                name = parts[2]
+                match = None
+                for p in providers:
+                    if p.get("name","").lower() == name.lower():
+                        match = p
+                        break
+                if match is None:
+                    # allow catalog names
+                    for cname, cbase in PROVIDER_CATALOG:
+                        if cname.lower() == name.lower() and cbase:
+                            match = {"name": cname, "base": cbase}
+                            break
+                if match is None:
+                    print(f"{DIM}unknown provider: {name}{RESET}")
+                    continue
+                base = match["base"]
+                STATE["base"] = base
+                STATE["api_key"] = match.get("api_key", "")
+                set_active_provider(match["name"], base, STATE.get("api_key",""), match.get("model",""))
+                models[:] = ensure_proxy(base) or models
+                if models and STATE.get("model") not in models:
+                    STATE["model"] = match.get("model") or models[0]
+                print(f"{DIM}provider: {match['name']} ({base}){RESET}")
+                print(f"{DIM}models: {', '.join(models[:20])}{' ...' if len(models)>20 else ''}{RESET}")
+                continue
+            print(f"{DIM}usage: /provider [list|catalog|add <name> <base_url> [api_key]|use <name>|remove <name>]{RESET}")
             continue
         if text == "/model" or text.startswith("/model "):
             parts = text.split()

@@ -29,6 +29,9 @@ const TOS_HTML = `<!doctype html>
       <p class="notice">By using this API, you accept the Toren Terms of Service.</p>
       <p>These terms apply to the Toren AI worker and API provided by the toren AI team. If you do not agree, do not use the API.</p>
 
+      <h2>Age requirement</h2>
+      <p>If you are under 13, you may not use the service unless a parent or other adult accepts these Terms of Service for you and takes responsibility for your use.</p>
+
       <h2>Acceptable use</h2>
       <p>You may use the API for lawful purposes. You are responsible for how you use the API and for any content you submit.</p>
 
