@@ -2953,7 +2953,9 @@ class TuiApp(Application):
                     base, self.history, text, model, emit, approval, cancel
                 )
             except Exception as exc:
-                emit(("error", f"{type(exc).__name__}: {exc}"))
+                import traceback as _traceback
+                tb = _traceback.format_exc(limit=6).strip()
+                emit(("error", f"{type(exc).__name__}: {exc}\\n{tb}"))
             finally:
                 emit(("task_done",))
 
@@ -3166,7 +3168,11 @@ class TuiApp(Application):
         if kind == "error":
             self._finish_thinking()
             self._active_assistant = None
-            self._append(InfoEntry(f"error \u00b7 {item[1]}", "error"))
+            msg = str(item[1])
+            lines = [l for l in msg.splitlines() if l.strip()]
+            self._append(InfoEntry(f"error \u00b7 {lines[0] if lines else msg}", "error"))
+            for line in lines[1:8]:
+                self._append(InfoEntry(line[:240], "warn"))
             self.status = ""
             return
         if kind == "approval":
