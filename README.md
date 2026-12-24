@@ -17,6 +17,29 @@ You can also point Toren at any OpenAI Responses-compatible endpoint with
 
 ## Install
 
+Install the latest release with the one-line installer:
+
+```bash
+curl -fsSL https://github.com/wigmastrrrrrrrrjr/toren/releases/latest/download/install.sh | bash
+```
+
+The installer downloads `toren.tar.gz` from the latest GitHub release and
+copies the runtime files into `~/.local/bin`. If that directory is not on your
+`PATH`, add it:
+
+```bash
+export PATH="$HOME/.local/bin:$PATH"
+```
+
+Then sign in and start Toren:
+
+```bash
+toren login
+toren
+```
+
+To install from a checkout instead:
+
 ```bash
 git clone https://github.com/wigmastrrrrrrrrjr/toren.git
 cd toren
@@ -24,13 +47,33 @@ cd toren
 toren
 ```
 
-`install.sh` copies the runtime files into `~/.local/bin` by default. Set
-`TOREN_BIN_DIR` to use another directory, or pass `--puter-alias` to create a
-`puter -> toren` symlink. The checkout also runs in place:
+`install.sh` accepts `--puter-alias` to create a `puter -> toren` symlink, and
+`TOREN_BIN_DIR` selects another install directory. The checkout also runs in
+place:
 
 ```bash
 ./toren
 python3 toren
+```
+
+## Update
+
+Check for and install the latest release:
+
+```bash
+toren update
+```
+
+Toren reads the latest GitHub release, downloads `toren.tar.gz`, checks the
+archive for unsafe paths and links, and replaces the installed runtime files in
+place. It keeps the current install directory, or you can pass `--bin-dir DIR`.
+Use `--force` to reinstall the same version, and `toren --version` to check
+what is installed.
+
+To reinstall with the installer instead:
+
+```bash
+curl -fsSL https://github.com/wigmastrrrrrrrrjr/toren/releases/latest/download/install.sh | bash
 ```
 
 ## Sign in with Puter
@@ -114,12 +157,14 @@ toren --proxy https://my-responses-endpoint.example/v1
 ## CLI options
 
 ```text
-usage: toren [-h] [-m MODEL] [-C DIR] [-y] [--proxy PROXY]
+usage: toren [-h] [--version] [-m MODEL] [-C DIR] [-y] [--proxy PROXY]
              [--context-limit CONTEXT_LIMIT] [-c] [--resume SESSION]
-             [command]
+             command ...
 
 usage: toren login [-h] [--port PORT] [--timeout SECONDS]
                    [--no-browser] [--token-file PATH]
+
+usage: toren update [-h] [--bin-dir DIR] [--force]
 ```
 
 | Option | Description |
@@ -131,6 +176,7 @@ usage: toren login [-h] [--port PORT] [--timeout SECONDS]
 | `--context-limit N` | Context window in tokens. Default is `393216` or `PUTER_CONTEXT_LIMIT`. |
 | `-c, --continue` | Resume the most recent saved session. |
 | `--resume SESSION` | Resume a session by id or title. |
+| `--version` | Show the Toren version and exit. |
 | `-h, --help` | Show help and exit. |
 
 ## TUI
@@ -329,11 +375,12 @@ implements `GET /models` and `POST /v1/responses` with SSE streaming.
 ├── toren                 # CLI entry point, tools, sessions, parser, compaction, proxy startup
 ├── toren_app.py          # Tessera TUI application
 ├── toren_auth.py         # localhost Puter login page and callback server
+├── toren_update.py       # release download and self-update logic
 ├── tessera/              # terminal UI engine (style, text, screen, input, terminal)
 ├── toren_tui/            # compatibility shim for old tessera imports
 ├── puter-proxy           # local Node bridge to Puter
-├── tests/                # standard-library tests for login and token handling
-├── install.sh            # local installer
+├── tests/                # standard-library tests for login, token, and update handling
+├── install.sh            # release downloader and local installer
 ├── Makefile              # check target
 ├── SECURITY.md
 └── LICENSE
@@ -356,6 +403,8 @@ the `toren` script.
 - Approval prompts are a safety gate, not a sandbox. `shell` runs with your
   user's privileges. `-y`, `/yes`, and "Allow always" skip confirmations.
   `fetch_url` can request any URL the model chooses.
+- `toren update` downloads the release over HTTPS, rejects unsafe or unusual
+  archive entries, and installs only the expected runtime files atomically.
 - `puter-proxy` listens on `127.0.0.1` only and does not log tokens.
 - Report vulnerabilities using the process in [`SECURITY.md`](SECURITY.md).
   Do not open a public issue with live secrets.

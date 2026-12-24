@@ -5,8 +5,8 @@ security reports are taken seriously.
 
 ## Supported versions
 
-Only the latest commit on `main` is supported with security fixes. Toren is
-pre-1.0 software; there are no maintained release branches yet.
+The latest release and the latest commit on `main` are supported with security
+fixes. Toren is pre-1.0 software; there are no maintained release branches yet.
 
 ## Reporting a vulnerability
 

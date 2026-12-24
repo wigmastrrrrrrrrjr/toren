@@ -54,6 +54,12 @@ if _HERE not in sys.path:
 # Configuration and palette
 # ---------------------------------------------------------------------------
 
+VERSION = "0.1.0"
+INSTALL_URL = (
+    "https://github.com/wigmastrrrrrrrrjr/toren/releases/latest/download/install.sh"
+)
+INSTALL_COMMAND = f"curl -fsSL {INSTALL_URL} | bash"
+
 DEFAULT_PROXY = os.environ.get("PUTER_PROXY_URL", "http://127.0.0.1:8788/v1")
 CONFIG_PATH = os.path.expanduser(
     os.environ.get("TOREN_CONFIG") or "~/.config/toren/config.json"
@@ -3457,7 +3463,16 @@ def main() -> int:
     parser = argparse.ArgumentParser(
         prog="toren",
         description="Toren CLI",
-        epilog="Run `toren login` to sign in to Puter in a browser.",
+        epilog=(
+            "Run `toren login` to sign in to Puter in a browser.\n"
+            f"Install or reinstall: {INSTALL_COMMAND}"
+        ),
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    parser.add_argument(
+        "--version",
+        action="version",
+        version=f"toren {VERSION}",
     )
     subparsers = parser.add_subparsers(dest="command", metavar="command")
     login_parser = subparsers.add_parser(
@@ -3488,6 +3503,25 @@ def main() -> int:
         metavar="PATH",
         default=None,
         help="token output path (default: PUTER_TOKEN_FILE or ~/.config/puter/token)",
+    )
+    update_parser = subparsers.add_parser(
+        "update",
+        help="download and install the latest release",
+        description=(
+            "Download the latest GitHub release archive and install it over "
+            "the current Toren copy."
+        ),
+    )
+    update_parser.add_argument(
+        "--bin-dir",
+        metavar="DIR",
+        default=None,
+        help="install directory (default: the current install, or ~/.local/bin)",
+    )
+    update_parser.add_argument(
+        "--force",
+        action="store_true",
+        help="reinstall even when the latest version is already installed",
     )
     parser.add_argument("-m", "--model", default=None)
     parser.add_argument("-C", "--dir", default=None)
@@ -3522,6 +3556,14 @@ def main() -> int:
             open_browser=not args.no_browser,
             timeout=args.timeout,
             token_file=args.token_file,
+        )
+    if args.command == "update":
+        from toren_update import update_toren
+
+        return update_toren(
+            VERSION,
+            bin_dir=args.bin_dir,
+            force=args.force,
         )
 
     prepared = prepare(args)
