@@ -3473,6 +3473,9 @@ def prepare(args):
         else:
             print(f"{DIM}puter-proxy not found; set PUTER_PROXY_BIN or install it.{RESET}")
         return None
+    host, _port, _prefix, _secure = parse_base(base)
+    if host not in LOCAL_HOSTS:
+        print(f"{DIM}By using this API you accept the Toren Terms of Service: https://toren-ai.csomeone301.workers.dev/tos{RESET}")
 
     model = args.model or cfg.get("model") or os.environ.get("TOREN_MODEL") or "deepseek/deepseek-v4.1-flash-1214-free"
     if model not in models:
