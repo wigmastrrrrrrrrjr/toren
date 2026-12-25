@@ -121,12 +121,18 @@ class Application:
         self.terminal = Terminal()
         self.parser = InputParser()
         self.renderer = TesseraRenderer()
-        self._wake_r, self._wake_w = os.pipe()
-        try:
-            os.set_blocking(self._wake_r, False)
-            os.set_blocking(self._wake_w, False)
-        except (AttributeError, OSError):
-            pass
+        self._wake_r: int | None = None
+        self._wake_w: int | None = None
+        self._wake_event: threading.Event | None = None
+        if self.terminal._unix:
+            self._wake_r, self._wake_w = os.pipe()
+            try:
+                os.set_blocking(self._wake_r, False)
+                os.set_blocking(self._wake_w, False)
+            except (AttributeError, OSError):
+                pass
+        else:
+            self._wake_event = threading.Event()
         self._running = False
         self._dirty = True
         self._resized = False
@@ -140,6 +146,9 @@ class Application:
 
     # -- control ---------------------------------------------------------
     def wake(self) -> None:
+        if self._wake_event is not None:
+            self._wake_event.set()
+            return
         try:
             os.write(self._wake_w, b"\x00")
         except OSError:
@@ -178,11 +187,34 @@ class Application:
 
     # -- internals -------------------------------------------------------
     def _drain_wake(self) -> None:
+        if self._wake_event is not None:
+            self._wake_event.clear()
+            return
         try:
             while os.read(self._wake_r, 1024):
                 pass
         except OSError:
             pass
+
+    def _render_frame(self) -> None:
+        cols, rows = self.terminal.size()
+        screen = Screen(cols, rows)
+        cursor = self.draw(screen)
+        out = self.renderer.draw(screen)
+        extra = ""
+        if cursor is None:
+            if self._cursor_visible:
+                extra = "\x1b[?25l"
+                self._cursor_visible = False
+        else:
+            x = max(0, min(cols - 1, cursor[0]))
+            y = max(0, min(rows - 1, cursor[1]))
+            if not self._cursor_visible:
+                extra += "\x1b[?25h"
+                self._cursor_visible = True
+            extra += f"\x1b[{y + 1};{x + 1}H"
+        self.terminal.write(out + extra)
+        self._frame += 1
 
     def _stdin_reader(self) -> None:
         """Background thread: read stdin and queue raw bytes (Windows only)."""
@@ -193,10 +225,22 @@ class Application:
             msvcrt.setmode(fd, os.O_BINARY)
         except Exception:
             pass
+        extended = {
+            "H": "\x1b[A",
+            "P": "\x1b[B",
+            "M": "\x1b[C",
+            "K": "\x1b[D",
+            "G": "\x1b[H",
+            "O": "\x1b[F",
+            "R": "\x1b[2~",
+            "S": "\x1b[3~",
+        }
         while not self._stdin_stop.is_set():
             if msvcrt.kbhit():
                 try:
                     ch = msvcrt.getwch()
+                    if ch in ("\x00", "\xe0"):
+                        ch = extended.get(msvcrt.getwch(), "")
                 except Exception:
                     break
                 if ch:
@@ -228,21 +272,24 @@ class Application:
             self._running = False
             self.wake()
 
-        for sig, handler in (
-            (signal.SIGTERM, on_term),
-            (signal.SIGHUP, on_term),
+        for name, handler in (
+            ("SIGTERM", on_term),
+            ("SIGHUP", on_term),
         ):
+            sig = getattr(signal, name, None)
+            if sig is None:
+                continue
             try:
                 previous[sig] = signal.signal(sig, handler)
             except (ValueError, OSError, AttributeError):
                 pass
         if not IS_WINDOWS:
-            try:
-                previous[signal.SIGWINCH] = signal.signal(
-                    signal.SIGWINCH, on_winch
-                )
-            except (ValueError, OSError, AttributeError):
-                pass
+            winch = getattr(signal, "SIGWINCH", None)
+            if winch is not None:
+                try:
+                    previous[winch] = signal.signal(winch, on_winch)
+                except (ValueError, OSError, AttributeError):
+                    pass
         return previous
 
     def run(self) -> None:
@@ -289,7 +336,7 @@ class Application:
                             if self._wake_r in ready:
                                 self._drain_wake()
                         else:
-                            # Windows: poll stdin queue and wake pipe.
+                            # Windows: poll stdin queue and wait on the wake event.
                             stdin_data = self._drain_stdin()
                             events = []
                             for data in stdin_data:
@@ -297,17 +344,11 @@ class Application:
                                     self._running = False
                                     break
                                 events.extend(self.parser.feed(data))
-                            try:
-                                ready, _, _ = select.select(
-                                    [self._wake_r], [], [], timeout or 0.05
-                                )
-                            except (OSError, ValueError):
-                                ready = []
-                            if self._wake_r in ready:
-                                self._drain_wake()
-                            if not events and timeout is None:
-                                # No stdin data and no wake: sleep briefly.
-                                time.sleep(timeout or 0.05)
+                            if not events and self._running:
+                                wait_timeout = 0.05 if timeout is None else timeout
+                                if self._wake_event is not None:
+                                    self._wake_event.wait(wait_timeout)
+                            self._drain_wake()
                         events.extend(self.parser.flush_if_idle())
                         for event in events:
                             self.on_event(event)
@@ -334,6 +375,8 @@ class Application:
                     except Exception:
                         pass
                     for fd in (self._wake_r, self._wake_w):
+                        if fd is None:
+                            continue
                         try:
                             os.close(fd)
                         except OSError:
