@@ -2,6 +2,13 @@ const DEFAULT_UPSTREAM = "https://api.tokenrouter.com";
 const DEFAULT_DAILY_TOKEN_LIMIT = 1_000_000_000;
 const LIMIT_MESSAGE = "you hit your free toren limit. Wait untill tomorrow to continue";
 const TOS_NOTICE = "by using this API you accept the toren tos: https://toren-ai.csomeone301.workers.dev/tos";
+const FREE_MODEL_FALLBACK = [
+  "deepseek/deepseek-v4.1-flash-1214-free",
+  "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free",
+];
+const FREE_MODELS_TTL_MS = 5 * 60 * 1000;
+const FREE_MODELS_RETRY_MS = 60 * 1000;
+let freeModelsCache = { expires: 0, upstream: "", ids: null };
 
 const TOS_HTML = `<!doctype html>
 <html lang="en">
@@ -216,6 +223,78 @@ function limitError(request, env, used, limit) {
     request,
     env,
   );
+}
+
+function parseModelList(value) {
+  return String(value || "")
+    .split(/[\n,]+/)
+    .map((part) => part.trim())
+    .filter(Boolean);
+}
+
+function isFreePricing(model) {
+  if (!model || typeof model !== "object") return false;
+  const ratio = Number(model.model_ratio);
+  const price = Number(model.model_price);
+  return Number.isFinite(ratio) && Number.isFinite(price) && ratio <= 0 && price <= 0;
+}
+
+async function fetchFreeModels(env, upstreamBase) {
+  const override = parseModelList(env.FREE_MODELS);
+  if (override.length > 0) return override;
+  const base = String(upstreamBase || DEFAULT_UPSTREAM).trim().replace(/\/+$/, "");
+  const now = Date.now();
+  if (freeModelsCache.ids && freeModelsCache.upstream === base && now < freeModelsCache.expires) {
+    return freeModelsCache.ids;
+  }
+  const fallback = FREE_MODEL_FALLBACK.slice();
+  try {
+    const pricingUrl = new URL("/api/pricing", base + "/").toString();
+    const response = await fetch(pricingUrl, {
+      headers: { accept: "application/json" },
+      redirect: "follow",
+    });
+    if (response.ok) {
+      const data = await response.json();
+      const models = Array.isArray(data && data.data) ? data.data : [];
+      const ids = [];
+      const seen = new Set();
+      for (const model of models) {
+        if (!isFreePricing(model)) continue;
+        const id = String(model.model_name || "").trim();
+        if (!id || seen.has(id)) continue;
+        seen.add(id);
+        ids.push(id);
+      }
+      if (ids.length > 0) {
+        freeModelsCache = { expires: now + FREE_MODELS_TTL_MS, upstream: base, ids };
+        return ids;
+      }
+    }
+  } catch (_) {}
+  freeModelsCache = { expires: now + FREE_MODELS_RETRY_MS, upstream: base, ids: fallback };
+  return fallback;
+}
+
+async function filterModelsResponse(response, freeIds) {
+  const contentType = (response.headers.get("content-type") || "").toLowerCase();
+  if (!contentType.includes("json")) return response;
+  try {
+    const data = await response.clone().json();
+    if (!data || !Array.isArray(data.data)) return response;
+    const allowed = new Set(freeIds);
+    const models = data.data.filter((model) => model && allowed.has(String(model.id || "").trim()));
+    const headers = new Headers(response.headers);
+    headers.delete("content-length");
+    headers.delete("content-encoding");
+    return new Response(JSON.stringify({ ...data, data: models }), {
+      status: response.status,
+      statusText: response.statusText,
+      headers,
+    });
+  } catch (_) {
+    return response;
+  }
 }
 
 function extractTotalTokens(obj) {
@@ -486,16 +565,47 @@ export default {
     }
 
     const upstreamBase = String(env.UPSTREAM_URL || DEFAULT_UPSTREAM).trim();
+    const freeModels = await fetchFreeModels(env, upstreamBase);
+    const freeModelSet = new Set(freeModels);
+    let upstreamBody;
+    if (request.method !== "GET" && request.method !== "HEAD") {
+      const contentType = (request.headers.get("content-type") || "").toLowerCase();
+      if (!contentType.includes("application/json")) {
+        return json({ error: { message: "The Toren free plan only supports JSON API requests.", type: "invalid_request_error" } }, 400, limitHeaders(used, limit), request, env);
+      }
+      const rawBody = await request.text();
+      let payload;
+      try {
+        payload = JSON.parse(rawBody);
+      } catch (_) {
+        return json({ error: { message: "Invalid JSON request body.", type: "invalid_request_error" } }, 400, limitHeaders(used, limit), request, env);
+      }
+      const model = payload && typeof payload === "object" && typeof payload.model === "string" ? payload.model.trim() : "";
+      if (!model) {
+        return json({ error: { message: "model is required.", type: "invalid_request_error" } }, 400, limitHeaders(used, limit), request, env);
+      }
+      if (!freeModelSet.has(model)) {
+        return json({
+          error: {
+            message: "The model " + model + " is not included in the Toren free plan. Free models: " + freeModels.join(", "),
+            type: "invalid_request_error",
+            code: "model_not_free",
+          },
+        }, 403, limitHeaders(used, limit), request, env);
+      }
+      upstreamBody = rawBody;
+    }
     const target = upstreamUrl(request.url, upstreamBase);
     const headers = filterRequestHeaders(request.headers);
     headers.set("authorization", "Bearer " + pickKey(keys, request.url));
+    if (upstreamBody !== undefined) headers.delete("content-length");
 
     let upstreamResponse;
     try {
       upstreamResponse = await fetch(target, {
         method: request.method,
         headers,
-        body: request.method === "GET" || request.method === "HEAD" ? undefined : request.body,
+        body: upstreamBody,
         redirect: "follow",
       });
     } catch (error) {
@@ -507,6 +617,10 @@ export default {
     for (const [key, value] of Object.entries(limitHeaders(used, limit))) responseHeaders.set(key, value);
 
     let response = new Response(upstreamResponse.body, { status: upstreamResponse.status, statusText: upstreamResponse.statusText, headers: responseHeaders });
+    const modelsPath = url.pathname.replace(/\/+$/, "");
+    if (modelsPath === "/v1/models" && (request.method === "GET" || request.method === "HEAD")) {
+      response = await filterModelsResponse(response, freeModels);
+    }
 
     const contentType = (response.headers.get("content-type") || "").toLowerCase();
     if (contentType.includes("text/event-stream")) {
