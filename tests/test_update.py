@@ -30,6 +30,7 @@ RUNTIME_FILES = (
     "toren",
     "toren_app.py",
     "toren_auth.py",
+    "toren_platform.py",
     "toren_update.py",
     "puter-proxy",
     "toren_tui/__init__.py",

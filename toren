@@ -39,7 +39,6 @@ import socket
 import sqlite3
 import subprocess
 import sys
-import termios
 import threading
 import time
 import urllib.error
@@ -50,11 +49,16 @@ _HERE = os.path.dirname(os.path.realpath(__file__))
 if _HERE not in sys.path:
     sys.path.insert(0, _HERE)
 
+from toren_platform import IS_WINDOWS, RawInput, kill_process, shell_command
+
+if not IS_WINDOWS:
+    import termios
+
 # ---------------------------------------------------------------------------
 # Configuration and palette
 # ---------------------------------------------------------------------------
 
-VERSION = "1.2.3"
+VERSION = "1.3.0"
 INSTALL_URL = (
     "https://github.com/wigmastrrrrrrrrjr/toren/releases/latest/download/install.sh"
 )
@@ -1221,104 +1225,103 @@ class Prompt:
             except EOFError:
                 return None
 
-        fd = sys.stdin.fileno()
-        old = termios.tcgetattr(fd)
         buf: list[str] = []
         pos = 0
         self.hist_idx = len(self.history)
         draft = ""
-        raw = termios.tcgetattr(fd)
-        raw[3] &= ~(termios.ECHO | termios.ICANON | termios.IEXTEN | termios.ISIG)
-        raw[0] &= ~(termios.IXON | termios.ICRNL)
-        raw[6][termios.VMIN] = 1
-        raw[6][termios.VTIME] = 0
-        try:
-            termios.tcsetattr(fd, termios.TCSANOW, raw)
-            while True:
-                self._render(buf, pos, placeholder)
-                ch = sys.stdin.read(1)
-                if ch == "":
-                    raise EOFError
-                if ch == "\x03":
-                    raise KeyboardInterrupt
-                if ch == "\x04":
-                    if buf:
-                        if pos < len(buf):
-                            buf.pop(pos)
-                    else:
+        fd = sys.stdin.fileno()
+        with RawInput(fd) as raw_input:
+            try:
+                while True:
+                    self._render(buf, pos, placeholder)
+                    ch = raw_input.read_one(timeout=0.01)
+                    if ch is None:
+                        continue
+                    if ch == "":
                         raise EOFError
-                    continue
-                if ch in ("\r", "\n"):
-                    line = "".join(buf).strip()
-                    if line:
-                        self.history.append(line)
-                    self._commit(line)
-                    return line
-                if ch in ("\x7f", "\x08"):
-                    if pos > 0:
-                        buf.pop(pos - 1)
-                        pos -= 1
-                    continue
-                if ch == "\x15":  # Ctrl-U
-                    buf, pos = [], 0
-                    continue
-                if ch == "\x0b":  # Ctrl-K
-                    del buf[pos:]
-                    continue
-                if ch == "\x17":  # Ctrl-W
-                    start = pos
-                    while start > 0 and buf[start - 1] == " ":
-                        start -= 1
-                    while start > 0 and buf[start - 1] != " ":
-                        start -= 1
-                    del buf[start:pos]
-                    pos = start
-                    continue
-                if ch == "\x01":  # Ctrl-A
-                    pos = 0
-                    continue
-                if ch == "\x05":  # Ctrl-E
-                    pos = len(buf)
-                    continue
-                if ch == "\x1b":
-                    seq = ""
-                    while select.select([fd], [], [], 0.01)[0]:
-                        seq += sys.stdin.read(1)
-                    if seq in ("[A", "[B"):
-                        if self.history:
-                            if seq == "[A" and self.hist_idx > 0:
-                                if self.hist_idx == len(self.history):
-                                    draft = "".join(buf)
-                                self.hist_idx -= 1
-                                entry = self.history[self.hist_idx]
-                                buf, pos = list(entry), len(entry)
-                            elif seq == "[B" and self.hist_idx < len(self.history):
-                                self.hist_idx += 1
-                                entry = (
-                                    draft
-                                    if self.hist_idx == len(self.history)
-                                    else self.history[self.hist_idx]
-                                )
-                                buf, pos = list(entry), len(entry)
-                    elif seq == "[D":
-                        pos = max(0, pos - 1)
-                    elif seq == "[C":
-                        pos = min(len(buf), pos + 1)
-                    elif seq in ("[H", "[F", "OH", "OF"):
-                        pos = 0 if seq in ("[H", "OH") else len(buf)
-                    elif seq in ("[1~", "[7~"):
+                    if ch == "\x03":
+                        raise KeyboardInterrupt
+                    if ch == "\x04":
+                        if buf:
+                            if pos < len(buf):
+                                buf.pop(pos)
+                        else:
+                            raise EOFError
+                        continue
+                    if ch in ("\r", "\n"):
+                        line = "".join(buf).strip()
+                        if line:
+                            self.history.append(line)
+                        self._commit(line)
+                        return line
+                    if ch in ("\x7f", "\x08"):
+                        if pos > 0:
+                            buf.pop(pos - 1)
+                            pos -= 1
+                        continue
+                    if ch == "\x15":  # Ctrl-U
+                        buf, pos = [], 0
+                        continue
+                    if ch == "\x0b":  # Ctrl-K
+                        del buf[pos:]
+                        continue
+                    if ch == "\x17":  # Ctrl-W
+                        start = pos
+                        while start > 0 and buf[start - 1] == " ":
+                            start -= 1
+                        while start > 0 and buf[start - 1] != " ":
+                            start -= 1
+                        del buf[start:pos]
+                        pos = start
+                        continue
+                    if ch == "\x01":  # Ctrl-A
                         pos = 0
-                    elif seq in ("[4~", "[8~"):
+                        continue
+                    if ch == "\x05":  # Ctrl-E
                         pos = len(buf)
-                    elif seq == "[3~":
-                        if pos < len(buf):
-                            buf.pop(pos)
-                    continue
-                if ch.isprintable():
-                    buf.insert(pos, ch)
-                    pos += 1
-        finally:
-            termios.tcsetattr(fd, termios.TCSADRAIN, old)
+                        continue
+                    if ch == "\x1b":
+                        seq = ""
+                        while True:
+                            nxt = raw_input.read_one(timeout=0.01)
+                            if nxt is None:
+                                break
+                            seq += nxt
+                        if seq in ("[A", "[B"):
+                            if self.history:
+                                if seq == "[A" and self.hist_idx > 0:
+                                    if self.hist_idx == len(self.history):
+                                        draft = "".join(buf)
+                                    self.hist_idx -= 1
+                                    entry = self.history[self.hist_idx]
+                                    buf, pos = list(entry), len(entry)
+                                elif seq == "[B" and self.hist_idx < len(self.history):
+                                    self.hist_idx += 1
+                                    entry = (
+                                        draft
+                                        if self.hist_idx == len(self.history)
+                                        else self.history[self.hist_idx]
+                                    )
+                                    buf, pos = list(entry), len(entry)
+                        elif seq == "[D":
+                            pos = max(0, pos - 1)
+                        elif seq == "[C":
+                            pos = min(len(buf), pos + 1)
+                        elif seq in ("[H", "[F", "OH", "OF"):
+                            pos = 0 if seq in ("[H", "OH") else len(buf)
+                        elif seq in ("[1~", "[7~"):
+                            pos = 0
+                        elif seq in ("[4~", "[8~"):
+                            pos = len(buf)
+                        elif seq == "[3~":
+                            if pos < len(buf):
+                                buf.pop(pos)
+                        continue
+                    if ch.isprintable():
+                        buf.insert(pos, ch)
+                        pos += 1
+            finally:
+                pass
 
 
 # ---------------------------------------------------------------------------
@@ -1644,13 +1647,7 @@ def run_tool(
         def kill_proc():
             if proc is None:
                 return
-            try:
-                os.killpg(proc.pid, signal.SIGKILL)
-            except Exception:
-                try:
-                    proc.kill()
-                except Exception:
-                    pass
+            kill_process(proc)
 
         try:
             proc = subprocess.Popen(
