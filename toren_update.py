@@ -67,6 +67,33 @@ def default_bin_dir() -> Path:
     return here
 
 
+def _fetch_release_redirect(timeout: int = 20) -> tuple[str, str]:
+    """Resolve the latest release tag from the github.com redirect.
+
+    This avoids the unauthenticated GitHub API rate limit when checking for
+    updates.
+    """
+    request = urllib.request.Request(
+        f"https://github.com/{REPO}/releases/latest",
+        headers={"User-Agent": "toren-update/1.0"},
+    )
+    try:
+        with urllib.request.urlopen(request, timeout=timeout) as response:
+            final_url = str(response.geturl() or "")
+    except urllib.error.HTTPError as exc:
+        raise UpdateError(f"could not check GitHub releases (HTTP {exc.code})") from exc
+    except (urllib.error.URLError, TimeoutError, OSError) as exc:
+        raise UpdateError(f"could not check GitHub releases: {exc}") from exc
+    marker = "/releases/tag/"
+    if marker not in final_url:
+        raise UpdateError("GitHub returned an invalid release redirect")
+    tag = final_url.split(marker, 1)[1].split("?", 1)[0].strip("/")
+    if not tag or "/" in tag:
+        raise UpdateError("the latest release has no tag")
+    asset_url = f"https://github.com/{REPO}/releases/latest/download/{ASSET_NAME}"
+    return tag, asset_url
+
+
 def fetch_release(api_url: str = RELEASES_API, timeout: int = 20) -> tuple[str, str]:
     """Return the latest release tag and its toren.tar.gz download URL."""
     request = urllib.request.Request(
@@ -80,6 +107,11 @@ def fetch_release(api_url: str = RELEASES_API, timeout: int = 20) -> tuple[str, 
         with urllib.request.urlopen(request, timeout=timeout) as response:
             raw = response.read(1024 * 1024)
     except urllib.error.HTTPError as exc:
+        if api_url == RELEASES_API and exc.code in (403, 429, 500, 502, 503, 504):
+            try:
+                return _fetch_release_redirect(timeout=timeout)
+            except UpdateError:
+                pass
         raise UpdateError(f"could not check GitHub releases (HTTP {exc.code})") from exc
     except (urllib.error.URLError, TimeoutError, OSError) as exc:
         raise UpdateError(f"could not check GitHub releases: {exc}") from exc

@@ -84,7 +84,7 @@ if not IS_WINDOWS:
 # Configuration and palette
 # ---------------------------------------------------------------------------
 
-VERSION = "1.4.3"
+VERSION = "1.4.4"
 INSTALL_URL = _RELEASE_INSTALL_URL
 INSTALL_COMMAND = f"curl -fsSL {INSTALL_URL} | bash"
 

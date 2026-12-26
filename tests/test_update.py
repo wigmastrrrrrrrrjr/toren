@@ -159,6 +159,29 @@ class ReleaseMetadataTest(unittest.TestCase):
             server.server_close()
             thread.join(timeout=2)
 
+    def test_fetch_release_falls_back_to_release_redirect(self) -> None:
+        error = toren_update.urllib.error.HTTPError(
+            toren_update.RELEASES_API, 403, "rate limited", {}, None
+        )
+        response = mock.MagicMock()
+        response.geturl.return_value = (
+            "https://github.com/wigmastrrrrrrrrjr/toren/releases/tag/v1.4.4"
+        )
+        response.__enter__.return_value = response
+        with mock.patch.object(
+            toren_update.urllib.request, "urlopen", side_effect=[error, response]
+        ) as urlopen:
+            tag, asset = toren_update.fetch_release(timeout=5)
+        self.assertEqual(tag, "v1.4.4")
+        self.assertEqual(
+            asset,
+            "https://github.com/wigmastrrrrrrrrjr/toren/releases/latest/download/toren.tar.gz",
+        )
+        self.assertEqual(urlopen.call_count, 2)
+        second = urlopen.call_args_list[1].args[0]
+        self.assertEqual(second.full_url, "https://github.com/wigmastrrrrrrrrjr/toren/releases/latest")
+        self.assertEqual(urlopen.call_args_list[1].kwargs.get("timeout"), 5)
+
     def test_fetch_release_requires_asset(self) -> None:
         payload = {"tag_name": "v1.0.0", "assets": []}
         response = mock.MagicMock()

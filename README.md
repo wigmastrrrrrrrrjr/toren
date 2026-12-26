@@ -213,7 +213,7 @@ On an interactive start, `toren` runs the loading screen in `core.py` before ope
 4. Starts the interface
 5. Done loading
 
-The update check is cached for six hours and has a short timeout. When a newer release is available, Toren automatically downloads, verifies, and installs it, then restarts into the updated CLI before continuing startup. If an update fails, Toren continues with the current version and shows a notice. Set `TOREN_NO_UPDATE_CHECK=1` to skip the check, `TOREN_NO_AUTO_UPDATE=1` to check without installing, or `TOREN_CHECK_UPDATES=1` to run the update flow in plain mode.
+The update check is cached for six hours and has a short timeout. It uses the GitHub API and falls back to the github.com release redirect if the API is rate limited. When a newer release is available, Toren automatically downloads, verifies, and installs it, then restarts into the updated CLI before continuing startup. If an update fails, Toren continues with the current version and shows a notice. Set `TOREN_NO_UPDATE_CHECK=1` to skip the check, `TOREN_NO_AUTO_UPDATE=1` to check without installing, or `TOREN_CHECK_UPDATES=1` to run the update flow in plain mode.
 
 ## TUI
 
