@@ -4995,17 +4995,17 @@ def handle_config_command(action: str, key: str | None = None, value: str | None
 def handle_theme_command(action: str, name: str | None = None) -> int:
     if action == "current":
         cfg = load_config()
-        print(resolve_theme(None, cfg.get("theme")))
+        print(toren_view.resolve_theme(None, cfg.get("theme")))
         return 0
     if action == "list":
-        for theme_name in theme_names():
+        for theme_name in toren_view.theme_names():
             print(theme_name)
         return 0
     if action == "set":
         if not name:
             print("usage: toren theme set <name>")
             return 2
-        resolved = resolve_theme(None, name)
+        resolved = toren_view.resolve_theme(None, name)
         cfg = load_config()
         cfg["theme"] = resolved
         if save_config(cfg):
