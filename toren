@@ -53,9 +53,24 @@ _HERE = os.path.dirname(os.path.realpath(__file__))
 if _HERE not in sys.path:
     sys.path.insert(0, _HERE)
 
-from toren_platform import IS_WINDOWS, RawInput, kill_process, shell_command
-import toren_account
-import toren_telemetry
+_RELEASE_INSTALL_URL = (
+    "https://github.com/wigmastrrrrrrrrjr/toren/releases/latest/download/install.sh"
+)
+
+try:
+    from toren_platform import IS_WINDOWS, RawInput, kill_process, shell_command
+    import toren_account
+    import toren_telemetry
+except ModuleNotFoundError as _exc:
+    _missing = _exc.name or "runtime module"
+    sys.stderr.write(
+        f"toren: missing runtime file {_missing!r} next to {os.path.abspath(__file__)}.\n"
+        "Toren needs all companion files from the release, not only the launcher.\n"
+        "Reinstall the full release with the same user that owns this install:\n"
+        f"  curl -fsSL {_RELEASE_INSTALL_URL} | bash\n"
+        "If Toren was installed for root, run the installer with sudo.\n"
+    )
+    raise SystemExit(2)
 
 if not IS_WINDOWS:
     import termios
@@ -64,10 +79,8 @@ if not IS_WINDOWS:
 # Configuration and palette
 # ---------------------------------------------------------------------------
 
-VERSION = "1.4.0"
-INSTALL_URL = (
-    "https://github.com/wigmastrrrrrrrrjr/toren/releases/latest/download/install.sh"
-)
+VERSION = "1.4.1"
+INSTALL_URL = _RELEASE_INSTALL_URL
 INSTALL_COMMAND = f"curl -fsSL {INSTALL_URL} | bash"
 
 DEFAULT_PROXY = os.environ.get(

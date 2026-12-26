@@ -273,6 +273,32 @@ class UpdateTest(unittest.TestCase):
             self.assertFalse(bin_dir.exists())
 
 
+class MissingRuntimeFilesTest(unittest.TestCase):
+    def test_launcher_without_companion_files_reports_reinstall_steps(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            launcher = Path(tmp) / "toren"
+            launcher.write_text(
+                (ROOT / "toren").read_text(encoding="utf-8"), encoding="utf-8"
+            )
+            launcher.chmod(0o755)
+            env = os.environ.copy()
+            env.pop("PYTHONPATH", None)
+            result = subprocess.run(
+                [str(launcher), "--version"],
+                cwd=tmp,
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+            self.assertEqual(result.returncode, 2, result.stderr)
+            self.assertIn("missing runtime file", result.stderr)
+            self.assertIn("toren_platform", result.stderr)
+            self.assertIn("Reinstall the full release", result.stderr)
+            self.assertIn("install.sh", result.stderr)
+            self.assertNotIn("Traceback", result.stderr)
+
+
 class InstallScriptTest(unittest.TestCase):
     def test_local_install_into_temp_bin(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
