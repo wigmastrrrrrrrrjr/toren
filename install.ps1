@@ -52,15 +52,32 @@ python "%~dp0toren" %*
 "@
     Set-Content -Path (Join-Path $BinDir "toren.cmd") -Value $Launcher -Encoding ASCII
 
+    $DataDir = Join-Path $env:LOCALAPPDATA "Toren"
+    $ConfigDir = Join-Path $DataDir "config"
+    $SessionsDir = Join-Path $DataDir "sessions"
+    $CheckpointsDir = Join-Path $DataDir "checkpoints"
+    $PluginsDir = Join-Path $DataDir "plugins"
+    foreach ($dir in @($DataDir, $ConfigDir, $SessionsDir, $CheckpointsDir, $PluginsDir)) {
+        New-Item -ItemType Directory -Path $dir -Force | Out-Null
+    }
+
+    # Keep Toren's mutable data under AppData instead of the default home profile path.
+    [Environment]::SetEnvironmentVariable("TOREN_CONFIG", (Join-Path $ConfigDir "config.json"), "User")
+    [Environment]::SetEnvironmentVariable("TOREN_SESSIONS_DIR", $SessionsDir, "User")
+    [Environment]::SetEnvironmentVariable("TOREN_CHECKPOINTS_DIR", $CheckpointsDir, "User")
+    [Environment]::SetEnvironmentVariable("TOREN_PLUGINS_DIR", $PluginsDir, "User")
+
     # Add BinDir to the user PATH if it is not already there.
     $UserPath = [Environment]::GetEnvironmentVariable("Path", "User")
     if ($UserPath -notlike "*$BinDir*") {
         [Environment]::SetEnvironmentVariable("Path", "$UserPath;$BinDir", "User")
-        Write-Host "Added $BinDir to your user PATH. Open a new terminal to use it."
+        Write-Host "Added $BinDir to your user PATH."
     }
 
     Write-Host "Installed Toren $Version to $BinDir"
-    Write-Host "Run: toren --version"
+    Write-Host "Data directory: $DataDir"
+    Write-Host "Starting Toren account setup in a new terminal..."
+    Start-Process -FilePath "cmd.exe" -ArgumentList "/k set `"TOREN_CONFIG=$(Join-Path $ConfigDir 'config.json')`" && set `"TOREN_SESSIONS_DIR=$SessionsDir`" && set `"TOREN_CHECKPOINTS_DIR=$CheckpointsDir`" && set `"TOREN_PLUGINS_DIR=$PluginsDir`" && toren signup && toren"
 } finally {
     Remove-Item -Recurse -Force $TempDir -ErrorAction SilentlyContinue
 }

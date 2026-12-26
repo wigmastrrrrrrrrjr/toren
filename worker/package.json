@@ -2,7 +2,7 @@
   "name": "toren-ai-worker",
   "private": true,
   "type": "module",
-  "version": "2.0.2",
+  "version": "2.0.3",
   "description": "Cloudflare Worker for Toren AI",
   "scripts": {
     "dev": "wrangler dev",
