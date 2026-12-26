@@ -1,0 +1,40 @@
+PackageIdentifier: wigmastrrrrrrrrjr.toren
+PackageVersion: 2.0.1
+PackageLocale: en-US
+Publisher: toren AI team
+PackageName: toren
+License: MIT
+ShortDescription: Terminal coding agent with a Tessera TUI, HTML/CSS viewer, and Toren AI support.
+Installers:
+  - Architecture: x64
+    InstallerType: zip
+    NestedInstallerType: portable
+    NestedInstallerFiles:
+      - RelativeFilePath: toren/toren.cmd
+        PortableCommandAlias: toren
+    InstallerUrl: https://github.com/wigmastrrrrrrrrjr/toren/releases/download/v2.0.1/toren.zip
+    InstallerSha256: 8c39dc53ae91fb0967b7bbd1159b1d94287fa4b9fdbd4a4c1fdd24bde484b21c
+ManifestType: installer
+ManifestVersion: 1.6.0
+---
+PackageIdentifier: wigmastrrrrrrrrjr.toren
+PackageVersion: 2.0.1
+PackageLocale: en-US
+Publisher: toren AI team
+PackageName: toren
+License: MIT
+ShortDescription: Terminal coding agent with a Tessera TUI, HTML/CSS viewer, and Toren AI support.
+Description: Toren is a terminal coding agent built by the toren AI team.
+Moniker: toren
+Tags:
+  - ai
+  - cli
+  - terminal
+  - coding-agent
+ManifestType: defaultLocale
+ManifestVersion: 1.6.0
+---
+PackageIdentifier: wigmastrrrrrrrrjr.toren
+PackageVersion: 2.0.1
+ManifestType: version
+ManifestVersion: 1.6.0
