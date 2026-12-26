@@ -337,7 +337,7 @@ test("signup data is encrypted at rest with purpose-specific keys", async () => 
   const created = await signup(env, email, password);
 
   const entries = [...env.LIMITS.store.entries()];
-  assert.equal(entries.length, 3);
+  assert.equal(entries.length, 4);
   const purposes = [];
   for (const [key, entry] of entries) {
     assert.ok(!key.includes(email), "KV key must not contain plaintext email");
@@ -352,7 +352,7 @@ test("signup data is encrypted at rest with purpose-specific keys", async () => 
     assert.ok(typeof parsed.data === "string" && parsed.data.length > 0);
     purposes.push(parsed.purpose);
   }
-  assert.deepEqual(purposes.sort(), ["account", "email-index", "session"]);
+  assert.deepEqual(purposes.sort(), ["account", "email-index", "session", "usage"]);
 
   const emailDigest = createHash("sha256").update(email).digest("hex");
   assert.equal(env.LIMITS.store.has("account-email:" + emailDigest), false);

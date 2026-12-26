@@ -3,7 +3,7 @@ main = "src/index.js"
 compatibility_date = "2026-12-24"
 
 [vars]
-ALLOWED_ORIGIN = "*"
+ALLOWED_ORIGIN = ""
 
 [[kv_namespaces]]
 binding = "LIMITS"

@@ -140,7 +140,7 @@ def fetch_release(api_url: str = RELEASES_API, timeout: int = 20) -> tuple[str, 
             if not isinstance(asset, dict) or asset.get("name") != ASSET_NAME:
                 continue
             url = asset.get("browser_download_url")
-            if isinstance(url, str) and url.startswith(("https://", "http://")):
+            if isinstance(url, str) and url.startswith("https://"):
                 asset_url = url
                 break
     if not asset_url:
@@ -150,6 +150,8 @@ def fetch_release(api_url: str = RELEASES_API, timeout: int = 20) -> tuple[str, 
 
 def download_asset(url: str, timeout: int = 30) -> bytes:
     """Download the release archive, keeping it within a size limit."""
+    if not isinstance(url, str) or not url.startswith("https://"):
+        raise UpdateError("release downloads must use HTTPS")
     request = urllib.request.Request(
         url, headers={"User-Agent": "toren-update/1.0"}
     )

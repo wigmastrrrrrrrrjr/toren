@@ -79,10 +79,12 @@ def plugin_dirs(cwd: str | None = None) -> list[str]:
         roots.append(os.path.abspath(os.path.expanduser(configured)))
     else:
         roots.append(os.path.abspath(os.path.expanduser("~/.config/toren/plugins")))
-    if cwd:
-        roots.append(os.path.join(os.path.abspath(cwd), ".toren", "plugins"))
-    else:
-        roots.append(os.path.join(os.getcwd(), ".toren", "plugins"))
+    trust_project = str(os.environ.get("TOREN_TRUST_PROJECT_PLUGINS", "")).strip().lower() in ("1", "true", "yes", "on")
+    if trust_project:
+        if cwd:
+            roots.append(os.path.join(os.path.abspath(cwd), ".toren", "plugins"))
+        else:
+            roots.append(os.path.join(os.getcwd(), ".toren", "plugins"))
     # De-duplicate while preserving order.
     seen = set()
     out = []

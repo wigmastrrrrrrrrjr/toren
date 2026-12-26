@@ -140,16 +140,26 @@ POST /auth/logout  (Authorization: Bearer &lt;session token&gt;)</code></pre>
   </body>
 </html>`;
 
+function allowedOrigin(request, env) {
+  const configured = String(env.ALLOWED_ORIGIN || "").trim();
+  if (!configured) return null;
+  if (configured === "*") return "*";
+  const origin = String(request && request.headers ? request.headers.get("origin") || "" : "").trim();
+  const allowed = configured.split(",").map((item) => item.trim()).filter(Boolean);
+  return allowed.includes(origin) ? origin : null;
+}
+
 function corsHeaders(request, env) {
-  const allowed = String(env.ALLOWED_ORIGIN || "*").trim() || "*";
-  return {
-    "access-control-allow-origin": allowed,
+  const origin = allowedOrigin(request, env);
+  const headers = {
     "access-control-allow-methods": "GET, POST, DELETE, OPTIONS",
     "access-control-allow-headers": "Authorization, Content-Type, X-Requested-With, X-Telemetry-Key",
     "access-control-expose-headers": "x-toren-tos, x-toren-limit-tokens, x-toren-used-tokens, x-toren-remaining-tokens, x-toren-limit-reset, x-toren-hourly-limit-tokens, x-toren-hourly-used-tokens, x-toren-hourly-remaining-tokens, x-toren-hourly-limit-reset, x-toren-monthly-limit-tokens, x-toren-monthly-used-tokens, x-toren-monthly-remaining-tokens, x-toren-monthly-limit-reset",
     "access-control-max-age": "86400",
     vary: "Origin",
   };
+  if (origin) headers["access-control-allow-origin"] = origin;
+  return headers;
 }
 
 function withCommonHeaders(headers, request, env) {
@@ -263,6 +273,16 @@ async function addCounter(env, key, tokens, ttl) {
   const encrypted = await encryptJson(env, { value: next }, "usage");
   if (!encrypted) return;
   await env.LIMITS.put(key, JSON.stringify(encrypted), { expirationTtl: ttl });
+}
+
+async function rateLimit(env, scope, ip, limit, windowSeconds) {
+  if (!env.LIMITS || !Number.isFinite(limit) || limit <= 0) return true;
+  const bucket = Math.floor(Date.now() / 1000 / windowSeconds);
+  const key = "ratelimit:" + scope + ":" + String(ip || "unknown") + ":" + String(bucket);
+  const current = await readCounter(env, key);
+  if (current >= limit) return false;
+  await addCounter(env, key, 1, windowSeconds + 5);
+  return true;
 }
 
 async function getAccountUsage(env, accountId) {
@@ -921,6 +941,10 @@ async function handleAuth(request, env) {
     const parsed = await parseAuthBody(request, env);
     if (parsed.error) return parsed.error;
     const data = parsed.data;
+    const ip = clientIp(request);
+    if (!(await rateLimit(env, "signup", ip, 10, 600))) {
+      return authError(429, "Too many signup attempts. Try again later.", "rate_limited", request, env);
+    }
     const email = normalizeEmail(data.email);
     const password = typeof data.password === "string" ? data.password : "";
     if (!validEmail(email)) {
@@ -954,6 +978,11 @@ async function handleAuth(request, env) {
       return authError(503, "Account encryption is not configured.", "server_error", request, env);
     }
     await env.LIMITS.put("account:" + id, JSON.stringify(encrypted));
+    const secondLookup = await lookupEmailIndex(env, email);
+    if (secondLookup.id && secondLookup.id !== id) {
+      await env.LIMITS.delete("account:" + id);
+      return authError(409, "An account with this email already exists. Sign in with `toren signin` (or POST /auth/signin).", "email_taken", request, env);
+    }
     if (!(await saveEmailIndex(env, lookup.keys, id))) {
       await env.LIMITS.delete("account:" + id);
       return authError(503, "Account encryption is not configured.", "server_error", request, env);
@@ -983,6 +1012,10 @@ async function handleAuth(request, env) {
     const parsed = await parseAuthBody(request, env);
     if (parsed.error) return parsed.error;
     const data = parsed.data;
+    const ip = clientIp(request);
+    if (!(await rateLimit(env, "signin", ip, 20, 600))) {
+      return authError(429, "Too many signin attempts. Try again later.", "rate_limited", request, env);
+    }
     const email = normalizeEmail(data.email);
     const password = typeof data.password === "string" ? data.password : "";
     if (!email || !password) {
@@ -1082,6 +1115,10 @@ async function handleTelemetry(request, env, ctx, url) {
   if (method === "POST") {
     if (!env.LIMITS) {
       return json({ error: { message: "Telemetry storage is not configured.", type: "server_error" } }, 503, {}, request, env);
+    }
+    const ip = clientIp(request);
+    if (!(await rateLimit(env, "telemetry", ip, 120, 3600))) {
+      return json({ error: { message: "Too many telemetry requests. Try again later.", type: "rate_limited" } }, 429, {}, request, env);
     }
     const body = await readRequestBody(request, MAX_TELEMETRY_BYTES);
     if (body.tooLarge) {

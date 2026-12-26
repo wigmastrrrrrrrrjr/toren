@@ -68,7 +68,7 @@ function readBody(req) {
     let data = ""
     req.on("data", (chunk) => {
       data += chunk
-      if (data.length > 40 * 1024 * 1024) {
+      if (data.length > 8 * 1024 * 1024) {
         reject(new Error("request body too large"))
         req.destroy()
       }
