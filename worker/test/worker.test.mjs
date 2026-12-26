@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import test, { afterEach, beforeEach } from "node:test";
 
 import worker from "../src/index.js";
@@ -327,4 +328,173 @@ test("telemetry endpoint still accepts opt-in batches and blocks unauthenticated
   assert.equal(listed.response.status, 200);
   assert.equal(listed.data.count, 1);
   assert.equal(listed.data.records[0].payload.events[0].event, "x");
+});
+
+test("signup data is encrypted at rest with purpose-specific keys", async () => {
+  const env = makeEnv();
+  const email = "alice@example.test";
+  const password = "correct-horse";
+  const created = await signup(env, email, password);
+
+  const entries = [...env.LIMITS.store.entries()];
+  assert.equal(entries.length, 3);
+  const purposes = [];
+  for (const [key, entry] of entries) {
+    assert.ok(!key.includes(email), "KV key must not contain plaintext email");
+    assert.ok(!entry.value.includes(email), "KV value must not contain plaintext email");
+    assert.ok(!entry.value.includes(password), "KV value must not contain plaintext password");
+    assert.ok(!entry.value.includes(created.account.id), "KV value must not contain plaintext account id");
+    assert.ok(!entry.value.includes(created.token), "KV value must not contain plaintext session token");
+    const parsed = JSON.parse(entry.value);
+    assert.equal(parsed.v, 2);
+    assert.ok(typeof parsed.purpose === "string" && parsed.purpose.length > 0);
+    assert.ok(typeof parsed.iv === "string" && parsed.iv.length > 0);
+    assert.ok(typeof parsed.data === "string" && parsed.data.length > 0);
+    purposes.push(parsed.purpose);
+  }
+  assert.deepEqual(purposes.sort(), ["account", "email-index", "session"]);
+
+  const emailDigest = createHash("sha256").update(email).digest("hex");
+  assert.equal(env.LIMITS.store.has("account-email:" + emailDigest), false);
+  assert.ok([...env.LIMITS.store.keys()].some((key) => key.startsWith("account-email-v2:")));
+  assert.ok([...env.LIMITS.store.keys()].includes("account:" + created.account.id));
+  const tokenDigest = createHash("sha256").update(created.token).digest("hex");
+  assert.ok(env.LIMITS.store.has("session:" + tokenDigest));
+  assert.equal(env.LIMITS.store.has("session:" + created.token), false);
+
+  const signedIn = await call(env, "POST", "/auth/signin", {
+    body: { email, password },
+  });
+  assert.equal(signedIn.response.status, 200, JSON.stringify(signedIn.data));
+  const nextTokenDigest = createHash("sha256").update(signedIn.data.token).digest("hex");
+  const nextSession = JSON.parse(env.LIMITS.store.get("session:" + nextTokenDigest).value);
+  assert.equal(nextSession.v, 2);
+  assert.equal(nextSession.purpose, "session");
+});
+
+test("legacy v1 accounts and plaintext email indexes migrate on signin", async () => {
+  const dataKey = Buffer.alloc(32, 7).toString("base64");
+  const env = makeEnv({ DATA_KEY: dataKey });
+  const email = "legacy@example.test";
+  const password = "correct-horse";
+  const accountId = "0123456789abcdef0123456789abcdef";
+  const salt = crypto.getRandomValues(new Uint8Array(16));
+  const material = await crypto.subtle.importKey(
+    "raw",
+    new TextEncoder().encode(password),
+    "PBKDF2",
+    false,
+    ["deriveBits"],
+  );
+  const bits = await crypto.subtle.deriveBits(
+    { name: "PBKDF2", salt, iterations: 100000, hash: "SHA-256" },
+    material,
+    256,
+  );
+  const account = {
+    id: accountId,
+    email,
+    password_salt: Buffer.from(salt).toString("base64"),
+    password_hash: Buffer.from(bits).toString("base64"),
+    password_iterations: 100000,
+    created_at: Date.now(),
+  };
+  const legacyKey = await crypto.subtle.importKey(
+    "raw",
+    new Uint8Array(Buffer.from(dataKey, "base64")),
+    { name: "AES-GCM" },
+    false,
+    ["encrypt"],
+  );
+  const iv = crypto.getRandomValues(new Uint8Array(12));
+  const cipher = await crypto.subtle.encrypt(
+    { name: "AES-GCM", iv },
+    legacyKey,
+    new TextEncoder().encode(JSON.stringify(account)),
+  );
+  const legacyEncrypted = {
+    v: 1,
+    iv: Buffer.from(iv).toString("base64"),
+    data: Buffer.from(cipher).toString("base64"),
+  };
+  await env.LIMITS.put("account:" + accountId, JSON.stringify(legacyEncrypted));
+  const legacyIndexKey =
+    "account-email:" + createHash("sha256").update(email).digest("hex");
+  await env.LIMITS.put(legacyIndexKey, accountId);
+
+  const signedIn = await call(env, "POST", "/auth/signin", {
+    body: { email, password },
+  });
+  assert.equal(signedIn.response.status, 200, JSON.stringify(signedIn.data));
+  assert.equal(signedIn.data.account.email, email);
+
+  const keys = [...env.LIMITS.store.keys()];
+  assert.equal(keys.includes(legacyIndexKey), false);
+  const keyedKey = keys.find((key) => key.startsWith("account-email-v2:"));
+  assert.ok(keyedKey);
+  const indexValue = env.LIMITS.store.get(keyedKey).value;
+  const indexRecord = JSON.parse(indexValue);
+  assert.equal(indexRecord.v, 2);
+  assert.equal(indexRecord.purpose, "email-index");
+  assert.ok(!indexValue.includes(accountId));
+
+  const sessionKey =
+    "session:" + createHash("sha256").update(signedIn.data.token).digest("hex");
+  const sessionRecord = JSON.parse(env.LIMITS.store.get(sessionKey).value);
+  assert.equal(sessionRecord.v, 2);
+  assert.equal(sessionRecord.purpose, "session");
+
+  const me = await call(env, "GET", "/auth/me", {
+    token: signedIn.data.token,
+  });
+  assert.equal(me.response.status, 200);
+  assert.equal(me.data.account.email, email);
+});
+
+test("legacy plaintext session records are encrypted when used", async () => {
+  const env = makeEnv();
+  const created = await signup(env);
+  const sessionKey =
+    "session:" + createHash("sha256").update(created.token).digest("hex");
+  const now = Date.now();
+  await env.LIMITS.put(
+    sessionKey,
+    JSON.stringify({
+      account_id: created.account.id,
+      created_at: now,
+      expires_at: now + 3600 * 1000,
+    }),
+    { expirationTtl: 3600 },
+  );
+
+  const me = await call(env, "GET", "/auth/me", { token: created.token });
+  assert.equal(me.response.status, 200, JSON.stringify(me.data));
+  const raw = env.LIMITS.store.get(sessionKey).value;
+  const stored = JSON.parse(raw);
+  assert.equal(stored.v, 2);
+  assert.equal(stored.purpose, "session");
+  assert.ok(!raw.includes(created.account.id));
+});
+
+test("account ciphertext cannot be replayed under another purpose", async () => {
+  const env = makeEnv();
+  const created = await signup(env);
+  const accountKey = "account:" + created.account.id;
+  const sessionKey =
+    "session:" + createHash("sha256").update(created.token).digest("hex");
+  env.LIMITS.store.get(accountKey).value =
+    env.LIMITS.store.get(sessionKey).value;
+  const me = await call(env, "GET", "/auth/me", { token: created.token });
+  assert.equal(me.response.status, 401);
+  assert.equal(me.data.error.code, "invalid_account_token");
+});
+
+test("signup stores nothing when encryption is not configured", async () => {
+  const env = makeEnv({ DATA_KEY: "" });
+  const response = await call(env, "POST", "/auth/signup", {
+    body: { email: "alice@example.test", password: "correct-horse" },
+  });
+  assert.equal(response.response.status, 503);
+  assert.equal(response.data.error.code, "server_error");
+  assert.equal(env.LIMITS.store.size, 0);
 });

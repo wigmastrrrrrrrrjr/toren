@@ -10,6 +10,11 @@ const MIN_PASSWORD_LENGTH = 8;
 const MAX_PASSWORD_LENGTH = 256;
 const MAX_EMAIL_LENGTH = 254;
 const PBKDF2_ITERATIONS = 100000;
+const ENCRYPTION_VERSION = 2;
+const ENCRYPTION_AAD_PREFIX = "toren-ai:v2:";
+const encryptionDerivedCache = new Map();
+const textEncoder = new TextEncoder();
+const textDecoder = new TextDecoder();
 const HOUR_COUNTER_TTL_SECONDS = 2 * 60 * 60;
 const MONTH_COUNTER_TTL_SECONDS = 32 * 24 * 60 * 60;
 const FREE_MODEL_FALLBACK = [
@@ -68,7 +73,7 @@ const TOS_HTML = `<!doctype html>
 
       <h2>Data and privacy</h2>
       <p>By using the API, you consent to collection of your account email, hashed password, account usage, IP address, and a device fingerprint derived from request metadata for security, abuse prevention, rate limiting, and service operation. We will never sell your data.</p>
-      <p>Account records, usage counters, and per-IP security records are stored encrypted. Unlocked per-IP security records are deleted after 30 days of inactivity; after 30 days of use they are locked in. Account records remain stored encrypted while your account exists.</p>
+      <p>Signup data is encrypted at rest. Account records, keyed email lookup entries, session records, usage counters, and per-IP security records are stored with AES-GCM encryption using purpose-specific keys derived from a server secret. Passwords are stored only as PBKDF2-SHA256 hashes, and email lookup keys use a keyed HMAC-SHA256 hash. Unlocked per-IP security records are deleted after 30 days of inactivity; after 30 days of use they are locked in. Account records remain stored encrypted while your account exists.</p>
       <p>CLI telemetry is optional and off by default. If you turn it on with <code>toren telemetry on</code>, the CLI sends detailed bug-help events to <code>/telementry/bughelp</code>. Turn it off any time with <code>toren telemetry off</code>. Telemetry records are stored encrypted and expire after 30 days.</p>
 
       <h2>Service limits</h2>
@@ -243,7 +248,7 @@ async function readCounter(env, key) {
   const raw = await env.LIMITS.get(key);
   if (!raw) return 0;
   try {
-    const decrypted = await decryptJson(env, JSON.parse(raw));
+    const decrypted = await decryptJson(env, JSON.parse(raw), "usage");
     const num = Number(decrypted && decrypted.value);
     if (Number.isFinite(num) && num > 0) return Math.floor(num);
   } catch (_) {}
@@ -255,7 +260,7 @@ async function addCounter(env, key, tokens, ttl) {
   if (!env.LIMITS || !Number.isFinite(tokens) || tokens <= 0) return;
   const current = await readCounter(env, key);
   const next = Math.max(0, Math.floor(current + tokens));
-  const encrypted = await encryptJson(env, { value: next });
+  const encrypted = await encryptJson(env, { value: next }, "usage");
   if (!encrypted) return;
   await env.LIMITS.put(key, JSON.stringify(encrypted), { expirationTtl: ttl });
 }
@@ -512,7 +517,7 @@ async function sha256Hex(text) {
   return Array.from(new Uint8Array(hash)).map((b) => b.toString(16).padStart(2, "0")).join("");
 }
 
-async function getAesKey(env) {
+async function masterKeyBytes(env) {
   const raw = String(env.DATA_KEY || "").trim();
   if (!raw) return null;
   try {
@@ -520,32 +525,105 @@ async function getAesKey(env) {
     try {
       bytes = base64ToBytes(raw.replace(/-/g, "+").replace(/_/g, "/"));
     } catch (_) {
-      bytes = new TextEncoder().encode(raw);
+      bytes = textEncoder.encode(raw);
     }
-    const keyBytes = bytes.length === 32 ? bytes : new Uint8Array(await crypto.subtle.digest("SHA-256", bytes));
+    if (bytes.length === 32) return bytes;
+    return new Uint8Array(await crypto.subtle.digest("SHA-256", bytes));
+  } catch (_) {
+    return null;
+  }
+}
+
+async function legacyAesKey(env) {
+  const keyBytes = await masterKeyBytes(env);
+  if (!keyBytes) return null;
+  try {
     return await crypto.subtle.importKey("raw", keyBytes, { name: "AES-GCM" }, false, ["encrypt", "decrypt"]);
   } catch (_) {
     return null;
   }
 }
 
-async function encryptJson(env, obj) {
-  const key = await getAesKey(env);
-  if (!key) return null;
-  const iv = crypto.getRandomValues(new Uint8Array(12));
-  const plain = new TextEncoder().encode(JSON.stringify(obj));
-  const encrypted = await crypto.subtle.encrypt({ name: "AES-GCM", iv }, key, plain);
-  return { v: 1, iv: bytesToBase64(iv), data: bytesToBase64(new Uint8Array(encrypted)) };
+async function derivedKeyBytes(env, purpose) {
+  const raw = String(env.DATA_KEY || "").trim();
+  if (!raw) return null;
+  const name = String(purpose || "").trim();
+  if (!name) return null;
+  const cacheKey = raw + "::" + name;
+  const cached = encryptionDerivedCache.get(cacheKey);
+  if (cached) return cached;
+  const master = await masterKeyBytes(env);
+  if (!master) return null;
+  try {
+    const material = await crypto.subtle.importKey("raw", master, "HKDF", false, ["deriveBits"]);
+    const bits = await crypto.subtle.deriveBits(
+      {
+        name: "HKDF",
+        hash: "SHA-256",
+        salt: textEncoder.encode("toren-ai:v2"),
+        info: textEncoder.encode(name),
+      },
+      material,
+      256,
+    );
+    const bytes = new Uint8Array(bits);
+    if (encryptionDerivedCache.size > 64) encryptionDerivedCache.clear();
+    encryptionDerivedCache.set(cacheKey, bytes);
+    return bytes;
+  } catch (_) {
+    return null;
+  }
 }
 
-async function decryptJson(env, payload) {
-  const key = await getAesKey(env);
-  if (!key || !payload || typeof payload !== "object") return null;
+async function purposeAesKey(env, purpose) {
+  const bytes = await derivedKeyBytes(env, purpose);
+  if (!bytes) return null;
   try {
+    return await crypto.subtle.importKey("raw", bytes, { name: "AES-GCM" }, false, ["encrypt", "decrypt"]);
+  } catch (_) {
+    return null;
+  }
+}
+
+async function encryptJson(env, obj, purpose = "data") {
+  const name = String(purpose || "data").trim() || "data";
+  const key = await purposeAesKey(env, name);
+  if (!key) return null;
+  const iv = crypto.getRandomValues(new Uint8Array(12));
+  const plain = textEncoder.encode(JSON.stringify(obj));
+  const additionalData = textEncoder.encode(ENCRYPTION_AAD_PREFIX + name);
+  const encrypted = await crypto.subtle.encrypt({ name: "AES-GCM", iv, additionalData }, key, plain);
+  return {
+    v: ENCRYPTION_VERSION,
+    purpose: name,
+    iv: bytesToBase64(iv),
+    data: bytesToBase64(new Uint8Array(encrypted)),
+  };
+}
+
+async function decryptJson(env, payload, purpose = null) {
+  if (!payload || typeof payload !== "object") return null;
+  try {
+    const version = Number(payload.v || 1);
     const iv = base64ToBytes(payload.iv);
     const data = base64ToBytes(payload.data);
-    const plain = await crypto.subtle.decrypt({ name: "AES-GCM", iv }, key, data);
-    return JSON.parse(new TextDecoder().decode(new Uint8Array(plain)));
+    let key;
+    let additionalData;
+    if (version === ENCRYPTION_VERSION) {
+      const recordPurpose = String(payload.purpose || "").trim();
+      if (!recordPurpose) return null;
+      if (purpose && recordPurpose !== purpose) return null;
+      key = await purposeAesKey(env, recordPurpose);
+      if (!key) return null;
+      additionalData = textEncoder.encode(ENCRYPTION_AAD_PREFIX + recordPurpose);
+    } else {
+      key = await legacyAesKey(env);
+      if (!key) return null;
+    }
+    const params = { name: "AES-GCM", iv };
+    if (additionalData) params.additionalData = additionalData;
+    const plain = await crypto.subtle.decrypt(params, key, data);
+    return JSON.parse(textDecoder.decode(new Uint8Array(plain)));
   } catch (_) {
     return null;
   }
@@ -651,8 +729,63 @@ function authError(status, message, code, request, env) {
   return json({ error: { message, type, code } }, status, {}, request, env);
 }
 
-async function emailIndexKey(email) {
-  return "account-email:" + (await sha256Hex(normalizeEmail(email)));
+async function emailIndexKeys(env, email) {
+  const normalized = normalizeEmail(email);
+  const keyedBytes = await derivedKeyBytes(env, "email-index");
+  let keyed = "";
+  if (keyedBytes) {
+    const hmacKey = await crypto.subtle.importKey(
+      "raw",
+      keyedBytes,
+      { name: "HMAC", hash: "SHA-256" },
+      false,
+      ["sign"],
+    );
+    const signature = await crypto.subtle.sign("HMAC", hmacKey, textEncoder.encode(normalized));
+    const digest = Array.from(new Uint8Array(signature)).map((b) => b.toString(16).padStart(2, "0")).join("");
+    keyed = "account-email-v2:" + digest;
+  }
+  const legacy = "account-email:" + (await sha256Hex(normalized));
+  return { keyed, legacy };
+}
+
+async function decodeEmailIndexValue(env, raw) {
+  const text = String(raw || "").trim();
+  if (!text) return "";
+  if (text.startsWith("{")) {
+    try {
+      const decrypted = await decryptJson(env, JSON.parse(text), "email-index");
+      return decrypted && typeof decrypted.account_id === "string" ? decrypted.account_id.trim() : "";
+    } catch (_) {
+      return "";
+    }
+  }
+  return /^[0-9a-f]{32}$/i.test(text) ? text : "";
+}
+
+async function lookupEmailIndex(env, email) {
+  const keys = await emailIndexKeys(env, email);
+  if (!keys.keyed) return { id: "", keys, legacy: false };
+  const current = await env.LIMITS.get(keys.keyed);
+  if (current) {
+    return { id: await decodeEmailIndexValue(env, current), keys, legacy: false };
+  }
+  const old = await env.LIMITS.get(keys.legacy);
+  if (old) {
+    return { id: await decodeEmailIndexValue(env, old), keys, legacy: true };
+  }
+  return { id: "", keys, legacy: false };
+}
+
+async function saveEmailIndex(env, keys, accountId, deleteLegacy = false) {
+  if (!keys || !keys.keyed || !accountId) return false;
+  const encrypted = await encryptJson(env, { account_id: accountId }, "email-index");
+  if (!encrypted) return false;
+  await env.LIMITS.put(keys.keyed, JSON.stringify(encrypted));
+  if (deleteLegacy && keys.legacy) {
+    await env.LIMITS.delete(keys.legacy);
+  }
+  return true;
 }
 
 async function loadAccountById(env, id) {
@@ -660,7 +793,7 @@ async function loadAccountById(env, id) {
   const raw = await env.LIMITS.get("account:" + id);
   if (!raw) return null;
   try {
-    return await decryptJson(env, JSON.parse(raw));
+    return await decryptJson(env, JSON.parse(raw), "account");
   } catch (_) {
     return null;
   }
@@ -678,7 +811,9 @@ async function createSession(env, accountId) {
     created_at: now,
     expires_at: now + SESSION_TTL_SECONDS * 1000,
   };
-  await env.LIMITS.put("session:" + (await sha256Hex(token)), JSON.stringify(record), {
+  const encrypted = await encryptJson(env, record, "session");
+  if (!encrypted) return null;
+  await env.LIMITS.put("session:" + (await sha256Hex(token)), JSON.stringify(encrypted), {
     expirationTtl: SESSION_TTL_SECONDS,
   });
   return { token, expiresAt: record.expires_at };
@@ -698,7 +833,8 @@ async function authenticate(request, env) {
         "Toren AI requires an account. Create one with `toren signup` (or POST /auth/signup), or sign in with `toren signin` (or POST /auth/signin). Free accounts include 100M tokens/month and 10M tokens/hour.",
     };
   }
-  const raw = await env.LIMITS.get("session:" + (await sha256Hex(token)));
+  const sessionKey = "session:" + (await sha256Hex(token));
+  const raw = await env.LIMITS.get(sessionKey);
   if (!raw) {
     return {
       ok: false,
@@ -708,10 +844,29 @@ async function authenticate(request, env) {
     };
   }
   let session = null;
+  let stored = null;
   try {
-    session = JSON.parse(raw);
+    stored = JSON.parse(raw);
   } catch (_) {
-    session = null;
+    stored = null;
+  }
+  if (stored && typeof stored === "object") {
+    if (Number(stored.v) === ENCRYPTION_VERSION) {
+      session = await decryptJson(env, stored, "session");
+    } else if (stored.account_id) {
+      session = stored;
+      const remaining = stored.expires_at
+        ? Math.ceil((Number(stored.expires_at) - Date.now()) / 1000)
+        : SESSION_TTL_SECONDS;
+      const encrypted = await encryptJson(env, stored, "session");
+      if (encrypted && remaining > 0) {
+        try {
+          await env.LIMITS.put(sessionKey, JSON.stringify(encrypted), {
+            expirationTtl: Math.max(60, Math.min(SESSION_TTL_SECONDS, remaining)),
+          });
+        } catch (_) {}
+      }
+    }
   }
   if (!session || !session.account_id || (session.expires_at && Number(session.expires_at) <= Date.now())) {
     return {
@@ -777,9 +932,9 @@ async function handleAuth(request, env) {
     if (password.length > MAX_PASSWORD_LENGTH) {
       return authError(400, "Password is too long.", "invalid_password", request, env);
     }
-    const indexKey = await emailIndexKey(email);
-    const existing = await env.LIMITS.get(indexKey);
-    if (existing) {
+    const lookup = await lookupEmailIndex(env, email);
+    if (lookup.id) {
+      if (lookup.legacy) await saveEmailIndex(env, lookup.keys, lookup.id, true);
       return authError(409, "An account with this email already exists. Sign in with `toren signin` (or POST /auth/signin).", "email_taken", request, env);
     }
     const id = randomId(16);
@@ -794,13 +949,19 @@ async function handleAuth(request, env) {
       password_iterations: PBKDF2_ITERATIONS,
       created_at: now,
     };
-    const encrypted = await encryptJson(env, account);
+    const encrypted = await encryptJson(env, account, "account");
     if (!encrypted) {
       return authError(503, "Account encryption is not configured.", "server_error", request, env);
     }
     await env.LIMITS.put("account:" + id, JSON.stringify(encrypted));
-    await env.LIMITS.put(indexKey, id);
+    if (!(await saveEmailIndex(env, lookup.keys, id))) {
+      await env.LIMITS.delete("account:" + id);
+      return authError(503, "Account encryption is not configured.", "server_error", request, env);
+    }
     const session = await createSession(env, id);
+    if (!session) {
+      return authError(503, "Account encryption is not configured.", "server_error", request, env);
+    }
     const usage = await getAccountUsage(env, id);
     return json({
       ok: true,
@@ -827,8 +988,8 @@ async function handleAuth(request, env) {
     if (!email || !password) {
       return authError(400, "Email and password are required.", "invalid_request", request, env);
     }
-    const id = await env.LIMITS.get(await emailIndexKey(email));
-    const account = id ? await loadAccountById(env, id) : null;
+    const lookup = await lookupEmailIndex(env, email);
+    const account = lookup.id ? await loadAccountById(env, lookup.id) : null;
     if (!account) {
       return authError(401, "Invalid email or password.", "invalid_credentials", request, env);
     }
@@ -838,7 +999,13 @@ async function handleAuth(request, env) {
     if (!timingSafeEqualText(passwordHash, account.password_hash)) {
       return authError(401, "Invalid email or password.", "invalid_credentials", request, env);
     }
+    if (lookup.legacy) {
+      await saveEmailIndex(env, lookup.keys, account.id, true);
+    }
     const session = await createSession(env, account.id);
+    if (!session) {
+      return authError(503, "Account encryption is not configured.", "server_error", request, env);
+    }
     const usage = await getAccountUsage(env, account.id);
     return json({
       ok: true,
@@ -943,7 +1110,7 @@ async function handleTelemetry(request, env, ctx, url) {
       user_agent: request.headers.get("user-agent") || "",
       payload,
     };
-    const encrypted = await encryptJson(env, record);
+    const encrypted = await encryptJson(env, record, "telemetry");
     if (!encrypted) {
       return json({ error: { message: "Telemetry encryption is not configured.", type: "server_error" } }, 503, {}, request, env);
     }
@@ -974,7 +1141,7 @@ async function handleTelemetry(request, env, ctx, url) {
       const raw = await env.LIMITS.get(key);
       if (!raw) continue;
       try {
-        const decrypted = await decryptJson(env, JSON.parse(raw));
+        const decrypted = await decryptJson(env, JSON.parse(raw), "telemetry");
         if (decrypted) records.push({ key, ...decrypted });
       } catch (_) {}
     }
@@ -1029,7 +1196,7 @@ async function recordUsage(env, request) {
   const raw = await env.LIMITS.get(key);
   if (raw) {
     try {
-      existing = await decryptJson(env, JSON.parse(raw));
+      existing = await decryptJson(env, JSON.parse(raw), "security");
     } catch (_) {
       existing = null;
     }
@@ -1052,7 +1219,7 @@ async function recordUsage(env, request) {
     tos_accepted: true,
   };
 
-  const encrypted = await encryptJson(env, record);
+  const encrypted = await encryptJson(env, record, "security");
   if (!encrypted) return;
   // Locked-in records are kept without TTL; inactive unlocked records expire after 30 days.
   const opts = lockedIn ? undefined : { expirationTtl: thirtyDays / 1000 };

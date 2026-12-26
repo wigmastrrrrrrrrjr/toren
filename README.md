@@ -85,6 +85,8 @@ toren signin
 
 Both commands prompt for your email and password. You can pass `--email you@example.com` and `--password-stdin` for scripts. Passwords are never printed or saved. The session token is saved to `~/.config/toren/account.json` with mode `0600`; the directory is created with mode `0700`.
 
+The worker encrypts signup data at rest. Account records, keyed email lookup entries, session records, usage counters, and per-IP security records use AES-GCM with purpose-specific keys derived from the server secret. Passwords are stored only as PBKDF2-SHA256 hashes, and email lookup keys use a keyed HMAC-SHA256 hash.
+
 Show your account and current usage:
 
 ```bash
