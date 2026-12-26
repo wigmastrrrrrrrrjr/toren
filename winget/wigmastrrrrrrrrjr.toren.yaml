@@ -13,7 +13,7 @@ Installers:
       - RelativeFilePath: toren/toren.cmd
         PortableCommandAlias: toren
     InstallerUrl: https://github.com/wigmastrrrrrrrrjr/toren/releases/download/v2.0.3/toren.zip
-    InstallerSha256: 8c39dc53ae91fb0967b7bbd1159b1d94287fa4b9fdbd4a4c1fdd24bde484b21c
+    InstallerSha256: 0480c089ae65f2b25f6ad2aaae5b744d1fc05e4332173fa101244bf32df161e4
 ManifestType: installer
 ManifestVersion: 1.6.0
 ---
