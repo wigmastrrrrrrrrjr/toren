@@ -37,8 +37,17 @@ REQUIRED_FILES = (
     "toren_platform.py",
     "toren_telemetry.py",
     "toren_update.py",
+    "toren_checkpoints.py",
+    "toren_export.py",
+    "toren_plugins.py",
+    "toren_view.py",
     "puter-proxy",
     "tessera/__init__.py",
+    "tessera/css.py",
+    "tessera/html.py",
+    "tessera/layout.py",
+    "tessera/theme.py",
+    "tessera/widgets.py",
     "toren_tui/__init__.py",
 )
 EXECUTABLES = {"toren", "puter-proxy"}
@@ -256,6 +265,10 @@ def install_tree(root: Path, bin_dir: Path) -> None:
         root / "toren_platform.py",
         root / "toren_telemetry.py",
         root / "toren_update.py",
+        root / "toren_checkpoints.py",
+        root / "toren_export.py",
+        root / "toren_plugins.py",
+        root / "toren_view.py",
         root / "puter-proxy",
         root / "toren_tui" / "__init__.py",
     ]

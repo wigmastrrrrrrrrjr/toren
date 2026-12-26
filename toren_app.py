@@ -17,6 +17,10 @@ import urllib.parse
 import webbrowser
 from dataclasses import dataclass, field
 
+import toren_checkpoints
+import toren_export
+import toren_plugins
+
 from tessera import (
     Application,
     KeyEvent,
@@ -25,8 +29,10 @@ from tessera import (
     Screen,
     Style,
     char_width,
+    get_theme,
     pad_cells,
     text_width,
+    theme_names,
     truncate_cells,
     wrap_text,
 )
@@ -266,7 +272,9 @@ _INLINE_RE = re.compile(
 )
 
 
-def inline_spans(text: str, base: Style = TEXT) -> list[tuple[str, Style]]:
+def inline_spans(text: str, base: Style | None = None) -> list[tuple[str, Style]]:
+    if base is None:
+        base = TEXT
     spans: list[tuple[str, Style]] = []
     pos = 0
     for match in _INLINE_RE.finditer(text):
@@ -504,6 +512,50 @@ class ApprovalRequest:
     result: str = "deny"
 
 
+def apply_theme(name: str | None = None) -> str:
+    """Apply a Tessera theme to the module-level TUI palette."""
+    global TEXT, USER_TEXT, BRIGHT, MUTED, FAINT, RULE, ACCENT, ACCENT_PLAIN
+    global AMBER, AMBER_DIM, AMBER_BOLD, GOLD, LOGO, SUCCESS, ERROR, WARN
+    global BAR_EMPTY, HEADING, QUOTE, THINK, BOLD_TEXT, LINK, INLINE_CODE
+    global CODE, CODE_LABEL, CODE_LABEL_FILL, CODE_FILL, DETAIL, INPUT_TEXT, LOG
+    global SEL_BG, SHIMMER, THINK_RAMP
+    theme = get_theme(name or "amber")
+    TEXT = Style(fg=theme.text)
+    USER_TEXT = Style(fg=theme.user_text)
+    BRIGHT = Style(fg=theme.bright)
+    MUTED = Style(fg=theme.muted)
+    FAINT = Style(fg=theme.faint)
+    RULE = Style(fg=theme.rule)
+    ACCENT = Style(fg=theme.accent, bold=True)
+    ACCENT_PLAIN = Style(fg=theme.accent_plain)
+    AMBER = Style(fg=theme.amber)
+    AMBER_DIM = Style(fg=theme.amber_dim)
+    AMBER_BOLD = Style(fg=theme.amber_bold, bold=True)
+    GOLD = Style(fg=theme.gold)
+    LOGO = Style(fg=theme.logo)
+    SUCCESS = Style(fg=theme.success)
+    ERROR = Style(fg=theme.error)
+    WARN = Style(fg=theme.warn)
+    BAR_EMPTY = Style(fg=theme.bar_empty)
+    HEADING = Style(fg=theme.heading, bold=True)
+    QUOTE = Style(fg=theme.quote, italic=True)
+    THINK = Style(fg=theme.think, italic=True)
+    BOLD_TEXT = Style(fg=theme.bold_text, bold=True)
+    LINK = Style(fg=theme.link, underline=True)
+    INLINE_CODE = Style(fg=theme.inline_code_fg, bg=theme.inline_code_bg)
+    CODE = Style(fg=theme.code_fg, bg=theme.code_bg)
+    CODE_LABEL = Style(fg=theme.code_label_fg, bg=theme.code_label_bg, bold=True)
+    CODE_LABEL_FILL = Style(bg=theme.code_label_bg)
+    CODE_FILL = Style(bg=theme.code_bg)
+    DETAIL = Style(fg=theme.detail)
+    INPUT_TEXT = Style(fg=theme.input_text)
+    LOG = Style(fg=theme.log, bold=True)
+    SHIMMER = theme.shimmer
+    THINK_RAMP = theme.think_ramp
+    globals()["SEL_BG"] = theme.select_bg
+    return theme.name
+
+
 COMMANDS: list[tuple[str, str, str]] = [
     ("/help", "", "show commands and keys"),
     ("/sessions", "", "browse and resume saved sessions"),
@@ -524,6 +576,13 @@ COMMANDS: list[tuple[str, str, str]] = [
     ("/signout", "", "sign out of Toren AI"),
     ("/login", "", "sign in to Puter in your browser"),
     ("/telemetry", "[on|off|status]", "toggle opt-in bug-help telemetry"),
+    ("/theme", "[name]", "switch the TUI theme"),
+    ("/view", "[file|url]", "render HTML/CSS or the dashboard"),
+    ("/dashboard", "", "show the Toren workspace dashboard"),
+    ("/export", "[md|json|html]", "export this session to a file"),
+    ("/undo", "[n]", "restore files from the latest checkpoint"),
+    ("/checkpoints", "", "list file checkpoints"),
+    ("/plugins", "", "list loaded plugins"),
     ("/exit", "", "quit toren"),
 ]
 
@@ -534,10 +593,14 @@ def draw_panel(
     y: int,
     w: int,
     h: int,
-    border: Style = AMBER,
+    border: Style | None = None,
     title: str = "",
-    title_style: Style = ACCENT,
+    title_style: Style | None = None,
 ) -> None:
+    if border is None:
+        border = AMBER
+    if title_style is None:
+        title_style = ACCENT
     if w < 2 or h < 2:
         return
     screen.fill(x + 1, y + 1, w - 2, h - 2)
@@ -588,6 +651,14 @@ class TuiApp(Application):
         self._view_h = 1
         self._total_lines = 0
         self._scroll_now = 0
+
+        try:
+            cfg = self.core.load_config()
+            apply_theme(cfg.get("theme"))
+            self.state["theme"] = cfg.get("theme") or "amber"
+        except Exception:
+            apply_theme("amber")
+            self.state["theme"] = "amber"
 
         self._rebuild_history()
         if resume_error:
@@ -3030,6 +3101,56 @@ class TuiApp(Application):
                 "flash": "",
                 "delete_mode": False,
             }
+            return
+        if cmd == "/theme":
+            if not arg:
+                self._add_info("themes: " + ", ".join(theme_names()), "info")
+                return
+            resolved = apply_theme(arg)
+            cfg = self.core.load_config()
+            cfg["theme"] = resolved
+            self.core.save_config(cfg)
+            self.state["theme"] = resolved
+            self.version += 1
+            self._wrap_cache = None
+            self.invalidate()
+            self._add_info(f"theme \u00b7 {resolved}", "ok")
+            return
+        if cmd == "/view":
+            self._add_info("run `toren view [file|url]` from your shell to open the HTML viewer", "info")
+            return
+        if cmd == "/dashboard":
+            self._add_info("run `toren dashboard` from your shell to open the workspace dashboard", "info")
+            return
+        if cmd == "/export":
+            fmt = arg or "md"
+            ok, message, _path = toren_export.export_session(None, fmt, None)
+            self._add_info(message, "ok" if ok else "error")
+            return
+        if cmd == "/undo":
+            count = 1
+            if arg:
+                try:
+                    count = max(1, int(arg))
+                except ValueError:
+                    count = 1
+            ok, message = toren_checkpoints.undo_latest(count)
+            self._add_info(message, "ok" if ok else "error")
+            return
+        if cmd == "/checkpoints":
+            items = toren_checkpoints.list_checkpoints(20)
+            if not items:
+                self._add_info("no checkpoints", "info")
+                return
+            for item in items:
+                self._add_info(toren_checkpoints.format_checkpoint(item), "info")
+            return
+        if cmd == "/plugins":
+            summary = toren_plugins.load_plugins(str(self.state.get("cwd") or os.getcwd()))
+            self._add_info("plugins: " + (", ".join(summary["loaded"]) or "(none)"), "info")
+            if summary["errors"]:
+                for err in summary["errors"]:
+                    self._add_info(err, "error")
             return
         self._add_info(f"unknown command \u00b7 {cmd} \u00b7 type /help", "error")
 

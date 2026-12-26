@@ -117,7 +117,7 @@ else
   fi
 fi
 
-for required in toren core.py toren_app.py toren_account.py toren_auth.py toren_platform.py toren_telemetry.py toren_update.py puter-proxy tessera/__init__.py toren_tui/__init__.py; do
+for required in toren core.py toren_app.py toren_account.py toren_auth.py toren_platform.py toren_telemetry.py toren_update.py toren_checkpoints.py toren_export.py toren_plugins.py toren_view.py puter-proxy tessera/__init__.py toren_tui/__init__.py; do
   if [ ! -f "$SOURCE_DIR/$required" ]; then
     echo "install.sh: missing $required in $SOURCE_DIR" >&2
     exit 1
@@ -134,6 +134,10 @@ install -m 644 "$SOURCE_DIR/toren_account.py" "$BIN_DIR/toren_account.py"
 install -m 644 "$SOURCE_DIR/toren_platform.py" "$BIN_DIR/toren_platform.py"
 install -m 644 "$SOURCE_DIR/toren_telemetry.py" "$BIN_DIR/toren_telemetry.py"
 install -m 644 "$SOURCE_DIR/toren_update.py" "$BIN_DIR/toren_update.py"
+install -m 644 "$SOURCE_DIR/toren_checkpoints.py" "$BIN_DIR/toren_checkpoints.py"
+install -m 644 "$SOURCE_DIR/toren_export.py" "$BIN_DIR/toren_export.py"
+install -m 644 "$SOURCE_DIR/toren_plugins.py" "$BIN_DIR/toren_plugins.py"
+install -m 644 "$SOURCE_DIR/toren_view.py" "$BIN_DIR/toren_view.py"
 install -m 644 "$SOURCE_DIR"/tessera/*.py "$BIN_DIR/tessera/"
 install -m 644 "$SOURCE_DIR/toren_tui/__init__.py" "$BIN_DIR/toren_tui/__init__.py"
 

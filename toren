@@ -66,6 +66,10 @@ try:
     import core
     import toren_account
     import toren_telemetry
+    import toren_checkpoints
+    import toren_export
+    import toren_plugins
+    import toren_view
 except ModuleNotFoundError as _exc:
     _missing = _exc.name or "runtime module"
     sys.stderr.write(
@@ -84,7 +88,7 @@ if not IS_WINDOWS:
 # Configuration and palette
 # ---------------------------------------------------------------------------
 
-VERSION = "1.4.4"
+VERSION = "2.0.0"
 INSTALL_URL = _RELEASE_INSTALL_URL
 INSTALL_COMMAND = f"curl -fsSL {INSTALL_URL} | bash"
 
@@ -426,6 +430,61 @@ TOOLS = [
             "required": ["path", "query"],
         },
     },
+    {
+        "type": "function",
+        "name": "apply_patch",
+        "description": "Apply a unified diff or a simple *** Begin Patch block to files. Creates parent directories and checkpoints changed files first.",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "patch": {"type": "string", "description": "Patch text to apply."},
+                "dry_run": {"type": "boolean", "description": "Validate without writing files."},
+            },
+            "required": ["patch"],
+        },
+    },
+    {
+        "type": "function",
+        "name": "archive",
+        "description": "List, create or extract ZIP/TAR archives safely. Extraction refuses paths outside the destination.",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "action": {"type": "string", "description": "list, create or extract."},
+                "path": {"type": "string", "description": "Archive path."},
+                "destination": {"type": "string", "description": "Extraction destination."},
+                "sources": {"type": "array", "items": {"type": "string"}, "description": "Files/directories for create."},
+                "format": {"type": "string", "description": "zip, tar, tar.gz or tar.bz2."},
+            },
+            "required": ["action", "path"],
+        },
+    },
+    {
+        "type": "function",
+        "name": "system_info",
+        "description": "Return non-secret system, Python, filesystem and Toren runtime information.",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "include_env": {"type": "boolean", "description": "Include selected non-secret environment variables."},
+            },
+        },
+    },
+    {
+        "type": "function",
+        "name": "html_render",
+        "description": "Render HTML/CSS to terminal text or a file using the Tessera HTML engine.",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "html": {"type": "string", "description": "HTML source to render."},
+                "path": {"type": "string", "description": "HTML file to render instead of inline HTML."},
+                "output": {"type": "string", "description": "Optional output file for rendered text."},
+                "width": {"type": "integer", "description": "Terminal width in cells (default 100)."},
+                "theme": {"type": "string", "description": "Tessera theme name."},
+            },
+        },
+    },
 ]
 
 TOOL_LABELS = {
@@ -513,7 +572,7 @@ Your job is to help the user with real software work in the terminal: understand
 - Do not invent file contents, command output, or external facts.
 
 ## Tool use
-Available tools: shell, read_file, write_file, edit_file, multi_edit, delete_path, move_path, make_dir, list_dir, tree, glob, grep, file_info, diff_files, git_status, git_diff, git_log, fetch_url, todo_write, sqlite_query.
+Available tools: {tools}.
 
 - Use glob/grep/list_dir/tree to locate code quickly.
 - Use read_file before editing unfamiliar files.
@@ -2132,6 +2191,7 @@ def _run_tool_impl(
             parent = os.path.dirname(os.path.abspath(path))
             if parent:
                 os.makedirs(parent, exist_ok=True)
+            toren_checkpoints.create_checkpoint([path], "write_file", STATE["cwd"])
             with open(path, "a" if append else "w", encoding="utf-8") as f:
                 f.write(content)
             detail = (
@@ -2183,6 +2243,7 @@ def _run_tool_impl(
             report(False, "denied")
             return "User denied this edit."
         try:
+            toren_checkpoints.create_checkpoint([path], "edit_file", STATE["cwd"])
             with open(path, "w", encoding="utf-8") as f:
                 f.write(updated)
         except Exception as exc:
@@ -2234,6 +2295,7 @@ def _run_tool_impl(
             report(False, "denied")
             return "User denied this edit."
         try:
+            toren_checkpoints.create_checkpoint([path], "multi_edit", STATE["cwd"])
             with open(path, "w", encoding="utf-8") as f:
                 f.write(data)
         except Exception as exc:
@@ -2276,6 +2338,7 @@ def _run_tool_impl(
         if not approve_fn("delete", raw):
             report(False, "denied")
             return "User denied this delete."
+        toren_checkpoints.create_checkpoint([path], "delete_path", STATE["cwd"])
         try:
             if os.path.isdir(path) and not os.path.islink(path):
                 if recursive:
@@ -2312,6 +2375,7 @@ def _run_tool_impl(
         if not approve_fn("move", f"{raw_src} \u2192 {raw_dst}"):
             report(False, "denied")
             return "User denied this move."
+        toren_checkpoints.create_checkpoint([src, dst], "move_path", STATE["cwd"])
         try:
             if os.path.lexists(dst) and overwrite:
                 if os.path.isdir(dst) and not os.path.islink(dst):
@@ -2703,6 +2767,74 @@ def _run_tool_impl(
             preview(result)
         return result
 
+    if name == "apply_patch":
+        patch = str(args.get("patch") or "")
+        if not patch.strip():
+            return _tool_fail(report, "patch", "Missing patch.")
+        dry_run = bool(args.get("dry_run"))
+        try:
+            touched = apply_patch_text(patch, dry_run=dry_run, cwd=STATE["cwd"])
+        except Exception as exc:
+            return _tool_fail(report, "patch", f"Patch failed: {exc}")
+        detail = f"{'validated' if dry_run else 'applied'} patch \u00b7 {len(touched)} file(s)"
+        report(True, detail)
+        return detail + (f" \u00b7 {', '.join(touched)}" if touched else "")
+
+    if name == "archive":
+        action = str(args.get("action") or "list").lower()
+        raw_path = str(args.get("path") or "")
+        if not raw_path.strip():
+            return _tool_fail(report, "archive", "Missing archive path.")
+        path = resolve_path(raw_path)
+        try:
+            result = run_archive(action, path, args, STATE["cwd"])
+        except Exception as exc:
+            return _tool_fail(report, "archive", f"Archive failed: {exc}")
+        report(True, f"archive {action} {raw_path}")
+        preview(result)
+        return result
+
+    if name == "system_info":
+        include_env = bool(args.get("include_env"))
+        info = system_info_text(include_env=include_env)
+        report(True, "system info")
+        preview(info)
+        return info
+
+    if name == "html_render":
+        source, _name, base_dir, _title = None, None, None, None
+        if args.get("html"):
+            source = str(args.get("html"))
+        elif args.get("path"):
+            raw = str(args.get("path"))
+            source, _name, base_dir, _title = toren_view.load_source(raw)
+        else:
+            return _tool_fail(report, "html_render", "Provide html or path.")
+        width = _clamp_int(args.get("width"), 100, 20, 240)
+        theme = str(args.get("theme") or "").strip() or None
+        doc = toren_view.render_target if False else None
+        import toren_view as _view
+
+        if args.get("path") and not args.get("html"):
+            document = _view.render_target(str(args.get("path")), width=width, theme=theme, core=sys.modules[__name__])
+        else:
+            document = _view.render_html(source, width=width, theme=_view.resolve_theme(sys.modules[__name__], theme), base_dir=base_dir)
+        output = str(args.get("output") or "").strip()
+        text = document.to_text()
+        if output:
+            out_path = resolve_path(output)
+            parent = os.path.dirname(os.path.abspath(out_path))
+            if parent:
+                os.makedirs(parent, exist_ok=True)
+            with open(out_path, "w", encoding="utf-8") as handle:
+                handle.write(text + "\n")
+            detail = f"rendered HTML to {output} ({document.width}x{document.height})"
+        else:
+            detail = f"rendered HTML ({document.width}x{document.height})"
+        report(True, detail)
+        preview(text)
+        return text
+
     if name == "fetch_url":
         url = str(args.get("url", "") or "").strip()
         try:
@@ -2994,12 +3126,20 @@ def is_user_message(item: dict) -> bool:
     return item.get("type") == "message" and (item.get("role") or "user") == "user"
 
 
+def all_tools() -> list[dict]:
+    """Built-in tools plus tools registered by plugins."""
+    return list(TOOLS) + list(toren_plugins.all_tool_schemas())
+
+
 def build_payload(history: list[dict], model: str) -> dict:
+    tools = all_tools()
     return {
         "model": model,
-        "instructions": SYSTEM.replace("{cwd}", STATE["cwd"]),
+        "instructions": SYSTEM.replace("{cwd}", STATE["cwd"]).replace(
+            "{tools}", ", ".join(str(item.get("name") or "") for item in tools)
+        ),
         "input": history,
-        "tools": TOOLS,
+        "tools": tools,
         "tool_choice": "auto",
         "stream": True,
     }
@@ -4724,6 +4864,8 @@ def prepare(args):
         os.environ.get("PUTER_COMPACT_KEEP") or cfg.get("compact_keep") or 0.2
     )
 
+    toren_plugins.load_plugins(STATE["cwd"])
+
     models = ensure_proxy(base)
     if not models:
         error = STATE.get("last_models_error") or {}
@@ -4785,6 +4927,109 @@ def prepare(args):
         else:
             resume_error = "no saved sessions to continue"
     return base, models, history, resume_error
+
+
+def handle_config_command(action: str, key: str | None = None, value: str | None = None) -> int:
+    cfg = load_config()
+    if action == "path":
+        print(CONFIG_PATH)
+        return 0
+    if action == "list":
+        print(json.dumps(cfg, indent=2, ensure_ascii=False))
+        return 0
+    if action == "get":
+        if not key:
+            print("usage: toren config get <key>")
+            return 2
+        cur = cfg
+        for part in key.split("."):
+            if isinstance(cur, dict) and part in cur:
+                cur = cur[part]
+            else:
+                print(f"{key}: (unset)")
+                return 1
+        print(json.dumps(cur, ensure_ascii=False) if not isinstance(cur, str) else cur)
+        return 0
+    if action == "set":
+        if not key or value is None:
+            print("usage: toren config set <key> <value>")
+            return 2
+        cur = cfg
+        parts = key.split(".")
+        for part in parts[:-1]:
+            cur = cur.setdefault(part, {})
+            if not isinstance(cur, dict):
+                print(f"cannot set nested key under non-object: {part}")
+                return 2
+        try:
+            parsed = json.loads(value)
+        except json.JSONDecodeError:
+            parsed = value
+        cur[parts[-1]] = parsed
+        if save_config(cfg):
+            print(f"set {key} = {parsed!r}")
+            return 0
+        print("could not save config")
+        return 1
+    if action == "unset":
+        if not key:
+            print("usage: toren config unset <key>")
+            return 2
+        cur = cfg
+        parts = key.split(".")
+        for part in parts[:-1]:
+            if not isinstance(cur, dict) or part not in cur:
+                print(f"{key}: already unset")
+                return 0
+            cur = cur[part]
+        if isinstance(cur, dict) and parts[-1] in cur:
+            del cur[parts[-1]]
+            if save_config(cfg):
+                print(f"unset {key}")
+                return 0
+        print(f"{key}: already unset")
+        return 0
+    return 2
+
+
+def handle_theme_command(action: str, name: str | None = None) -> int:
+    if action == "current":
+        cfg = load_config()
+        print(resolve_theme(None, cfg.get("theme")))
+        return 0
+    if action == "list":
+        for theme_name in theme_names():
+            print(theme_name)
+        return 0
+    if action == "set":
+        if not name:
+            print("usage: toren theme set <name>")
+            return 2
+        resolved = resolve_theme(None, name)
+        cfg = load_config()
+        cfg["theme"] = resolved
+        if save_config(cfg):
+            print(f"theme set to {resolved}")
+            return 0
+        print("could not save config")
+        return 1
+    return 2
+
+
+def handle_checkpoints_command(limit: int) -> int:
+    items = toren_checkpoints.list_checkpoints(limit=limit)
+    if not items:
+        print("no checkpoints")
+        return 0
+    for item in items:
+        print(toren_checkpoints.format_checkpoint(item))
+    return 0
+
+
+def handle_undo_command(count: int) -> int:
+    ok, message = toren_checkpoints.undo_latest(count or 1)
+    print(message)
+    return 0 if ok else 1
 
 
 def main() -> int:
@@ -4932,6 +5177,47 @@ def main() -> int:
         default=None,
         help="Toren AI worker root URL (default: TOREN_AI_URL or the public worker)",
     )
+
+    view_parser = subparsers.add_parser("view", help="render HTML/CSS in the terminal")
+    view_parser.add_argument("target", nargs="?", default=None, help="HTML file, URL, -, or raw HTML")
+    view_parser.add_argument("--dump", action="store_true", help="print rendered text instead of opening the viewer")
+    view_parser.add_argument("--ansi", action="store_true", help="print ANSI-styled output")
+    view_parser.add_argument("--width", type=int, default=None, help="render width in cells")
+    view_parser.add_argument("--height", type=int, default=None, help="render height in cells")
+    view_parser.add_argument("--theme", default=None, help="Tessera theme name")
+    view_parser.add_argument("--max-height", type=int, default=4000, help="maximum rendered height")
+
+    dashboard_parser = subparsers.add_parser("dashboard", help="show the Toren workspace dashboard")
+    dashboard_parser.add_argument("--dump", action="store_true", help="print rendered text instead of opening the viewer")
+    dashboard_parser.add_argument("--ansi", action="store_true", help="print ANSI-styled output")
+    dashboard_parser.add_argument("--width", type=int, default=None, help="render width in cells")
+    dashboard_parser.add_argument("--height", type=int, default=None, help="render height in cells")
+    dashboard_parser.add_argument("--theme", default=None, help="Tessera theme name")
+    dashboard_parser.add_argument("--max-height", type=int, default=4000, help="maximum rendered height")
+
+    config_parser = subparsers.add_parser("config", help="inspect or update Toren config")
+    config_parser.add_argument("action", nargs="?", default="path", choices=("path", "list", "get", "set", "unset"))
+    config_parser.add_argument("key", nargs="?")
+    config_parser.add_argument("value", nargs="?")
+
+    theme_parser = subparsers.add_parser("theme", help="list or set the TUI theme")
+    theme_parser.add_argument("action", nargs="?", default="list", choices=("list", "set", "current"))
+    theme_parser.add_argument("name", nargs="?")
+
+    export_parser = subparsers.add_parser("export", help="export a session to md, json or html")
+    export_parser.add_argument("session", nargs="?", default=None)
+    export_parser.add_argument("--format", "-f", default="md", choices=("md", "markdown", "json", "html", "htm"))
+    export_parser.add_argument("--output", "-o", default=None)
+
+    checkpoints_parser = subparsers.add_parser("checkpoints", help="list file checkpoints")
+    checkpoints_parser.add_argument("--limit", type=int, default=20)
+
+    undo_parser = subparsers.add_parser("undo", help="restore the latest file checkpoint")
+    undo_parser.add_argument("count", nargs="?", type=int, default=1)
+
+    plugins_parser = subparsers.add_parser("plugins", help="list loaded plugins")
+    plugins_parser.add_argument("--dir", default=None)
+
     parser.add_argument("-m", "--model", default=None)
     parser.add_argument("-C", "--dir", default=None)
     parser.add_argument("-y", "--yes", action="store_true", help="auto-approve tool actions")
@@ -5016,6 +5302,56 @@ def main() -> int:
         )
         telemetry_emit("command_end", command="update", exit_code=code)
         return code
+
+    if args.command == "view":
+        return toren_view.run_viewer(
+            args.target,
+            dump=args.dump,
+            ansi=args.ansi,
+            width=args.width,
+            height=args.height,
+            theme=args.theme,
+            core=sys.modules[__name__],
+            max_height=args.max_height,
+        )
+    if args.command == "dashboard":
+        return toren_view.run_viewer(
+            None,
+            dashboard=True,
+            dump=args.dump,
+            ansi=args.ansi,
+            width=args.width,
+            height=args.height,
+            theme=args.theme,
+            core=sys.modules[__name__],
+            max_height=args.max_height,
+        )
+    if args.command == "config":
+        return handle_config_command(args.action, args.key, args.value)
+    if args.command == "theme":
+        return handle_theme_command(args.action, args.name)
+    if args.command == "export":
+        ok, message, _path = toren_export.export_session(args.session, args.format, args.output)
+        print(f"{'ok' if ok else 'error'}: {message}" if False else message)
+        return 0 if ok else 1
+    if args.command == "checkpoints":
+        return handle_checkpoints_command(args.limit)
+    if args.command == "undo":
+        return handle_undo_command(args.count)
+    if args.command == "plugins":
+        if args.dir:
+            os.environ["TOREN_PLUGINS_DIR"] = args.dir
+        summary = toren_plugins.load_plugins(STATE.get("cwd", os.getcwd()) if "STATE" in globals() else os.getcwd())
+        print("loaded:", ", ".join(summary["loaded"]) or "(none)")
+        if summary["tools"]:
+            print("tools:", ", ".join(summary["tools"]))
+        if summary["commands"]:
+            print("commands:", ", ".join(summary["commands"]))
+        if summary["errors"]:
+            print("errors:")
+            for err in summary["errors"]:
+                print("  " + err)
+        return 0 if not summary["errors"] else 1
 
     telemetry_start(command="run")
     telemetry_emit("cli_start", version=VERSION, argv=toren_telemetry.sanitize_argv(sys.argv[1:]))
@@ -5421,8 +5757,390 @@ def main() -> int:
                 print(f"{DIM}{help_line}{RESET}")
             continue
 
+        if text == "/theme" or text.startswith("/theme "):
+            arg = text[len("/theme"):].strip()
+            if not arg:
+                from tessera.theme import theme_names as _theme_names
+
+                print("\\n".join(_theme_names()))
+            else:
+                print(toren_view.resolve_theme(None, arg))
+            continue
+        if text in ("/view",) or text.startswith("/view "):
+            print("run `toren view [file|url]` from your shell to open the HTML viewer")
+            continue
+        if text == "/dashboard":
+            print("run `toren dashboard` from your shell to open the workspace dashboard")
+            continue
+        if text == "/export" or text.startswith("/export "):
+            parts = text.split()
+            fmt = parts[1] if len(parts) > 1 else "md"
+            ok, message, _path = toren_export.export_session(None, fmt, None)
+            print(message)
+            continue
+        if text == "/undo" or text.startswith("/undo "):
+            parts = text.split()
+            count = int(parts[1]) if len(parts) > 1 and parts[1].isdigit() else 1
+            ok, message = toren_checkpoints.undo_latest(count)
+            print(message)
+            continue
+        if text == "/checkpoints":
+            for item in toren_checkpoints.list_checkpoints(20):
+                print(toren_checkpoints.format_checkpoint(item))
+            continue
+        if text == "/plugins":
+            summary = toren_plugins.load_plugins(STATE.get("cwd", os.getcwd()))
+            print("loaded:", ", ".join(summary["loaded"]) or "(none)")
+            if summary["errors"]:
+                for err in summary["errors"]:
+                    print("error:", err)
+            continue
+
         run_turn(base, history, text, STATE["model"])
         save_session(history)
+
+
+# ---------------------------------------------------------------------------
+# New tool helpers
+# ---------------------------------------------------------------------------
+
+
+def _patch_target_path(header: str, cwd: str) -> str:
+    value = header.strip()
+    if value.startswith("a/") or value.startswith("b/"):
+        value = value[2:]
+    if value in ("/dev/null", "dev/null", ""):
+        return ""
+    return os.path.abspath(os.path.join(cwd, os.path.expanduser(value)))
+
+
+def _apply_update_lines(original: str, hunk_lines: list[str]) -> str:
+    source = original.splitlines(keepends=True)
+    # Normalize to lines without endings for matching, preserve final newline.
+    had_trailing_newline = original.endswith("\n")
+    lines = original.splitlines()
+    out: list[str] = []
+    cursor = 0
+    for raw in hunk_lines:
+        if raw.strip() == "@@" or raw.startswith("@@ "):
+            continue
+        if not raw:
+            kind = " "
+            text = ""
+        else:
+            kind = raw[:1]
+            text = raw[1:]
+        if kind == " ":
+            if cursor >= len(lines) or lines[cursor] != text:
+                raise ValueError(f"context mismatch at line {cursor + 1}: expected {text!r}")
+            out.append(text)
+            cursor += 1
+        elif kind == "-":
+            if cursor >= len(lines) or lines[cursor] != text:
+                raise ValueError(f"removal mismatch at line {cursor + 1}: expected {text!r}")
+            cursor += 1
+        elif kind == "+":
+            out.append(text)
+        elif kind == "\\":
+            continue
+        else:
+            # Treat unknown lines as context.
+            if cursor >= len(lines) or lines[cursor] != raw:
+                raise ValueError(f"unexpected patch line: {raw!r}")
+            out.append(raw)
+            cursor += 1
+    out.extend(lines[cursor:])
+    result = "\n".join(out)
+    if had_trailing_newline and result and not result.endswith("\n"):
+        result += "\n"
+    if not result and not lines:
+        return ""
+    return result
+
+
+def apply_patch_text(patch: str, dry_run: bool = False, cwd: str | None = None) -> list[str]:
+    cwd = os.path.abspath(cwd or os.getcwd())
+    lines = patch.replace("\r\n", "\n").replace("\r", "\n").split("\n")
+    touched: list[str] = []
+    # Begin Patch format.
+    if any(line.strip() == "*** Begin Patch" for line in lines):
+        i = 0
+        while i < len(lines):
+            stripped = lines[i].strip()
+            if stripped == "*** Begin Patch":
+                i += 1
+                continue
+            if stripped == "*** End Patch":
+                break
+            if stripped.startswith("*** Update File:"):
+                path = _patch_target_path(stripped[len("*** Update File:"):], cwd)
+                i += 1
+                hunk: list[str] = []
+                while i < len(lines) and not lines[i].strip().startswith("***"):
+                    hunk.append(lines[i])
+                    i += 1
+                if not dry_run:
+                    toren_checkpoints.create_checkpoint([path], "apply_patch", cwd)
+                try:
+                    with open(path, encoding="utf-8") as handle:
+                        original = handle.read()
+                except FileNotFoundError:
+                    original = ""
+                updated = _apply_update_lines(original, hunk)
+                if not dry_run:
+                    parent = os.path.dirname(path)
+                    if parent:
+                        os.makedirs(parent, exist_ok=True)
+                    with open(path, "w", encoding="utf-8") as handle:
+                        handle.write(updated)
+                touched.append(path)
+                continue
+            if stripped.startswith("*** Add File:"):
+                path = _patch_target_path(stripped[len("*** Add File:"):], cwd)
+                i += 1
+                content_lines: list[str] = []
+                while i < len(lines) and not lines[i].strip().startswith("***"):
+                    if lines[i].startswith("+"):
+                        content_lines.append(lines[i][1:])
+                    elif lines[i].strip():
+                        content_lines.append(lines[i])
+                    i += 1
+                if not dry_run:
+                    toren_checkpoints.create_checkpoint([path], "apply_patch", cwd)
+                    parent = os.path.dirname(path)
+                    if parent:
+                        os.makedirs(parent, exist_ok=True)
+                    with open(path, "w", encoding="utf-8") as handle:
+                        handle.write("\n".join(content_lines))
+                        if content_lines:
+                            handle.write("\n")
+                touched.append(path)
+                continue
+            if stripped.startswith("*** Delete File:"):
+                path = _patch_target_path(stripped[len("*** Delete File:"):], cwd)
+                if not dry_run:
+                    toren_checkpoints.create_checkpoint([path], "apply_patch", cwd)
+                    try:
+                        os.unlink(path)
+                    except FileNotFoundError:
+                        pass
+                touched.append(path)
+                i += 1
+                continue
+            i += 1
+        return touched
+
+    # Unified diff format.
+    i = 0
+    n = len(lines)
+    while i < n:
+        if not lines[i].startswith("--- "):
+            i += 1
+            continue
+        old_header = lines[i][4:]
+        if i + 1 >= n or not lines[i + 1].startswith("+++ "):
+            i += 1
+            continue
+        new_header = lines[i + 1][4:]
+        i += 2
+        old_path = _patch_target_path(old_header.split("\t", 1)[0], cwd)
+        new_path = _patch_target_path(new_header.split("\t", 1)[0], cwd)
+        if old_path == "" and new_path:
+            path = new_path
+            is_delete = False
+            is_create = True
+        elif new_path == "" and old_path:
+            path = old_path
+            is_delete = True
+            is_create = False
+        else:
+            path = new_path or old_path
+            is_delete = False
+            is_create = False
+        hunk_lines: list[str] = []
+        while i < n and not lines[i].startswith("--- "):
+            if lines[i].startswith("@@"):
+                i += 1
+                continue
+            if lines[i].startswith(("+", "-", " ")):
+                hunk_lines.append(lines[i])
+            elif lines[i].strip() == "":
+                hunk_lines.append(" ")
+            i += 1
+        if is_delete:
+            if not dry_run:
+                toren_checkpoints.create_checkpoint([path], "apply_patch", cwd)
+                try:
+                    os.unlink(path)
+                except FileNotFoundError:
+                    pass
+            touched.append(path)
+            continue
+        if is_create:
+            content = "".join(line[1:] + "\n" for line in hunk_lines if line.startswith("+"))
+            if not dry_run:
+                toren_checkpoints.create_checkpoint([path], "apply_patch", cwd)
+                parent = os.path.dirname(path)
+                if parent:
+                    os.makedirs(parent, exist_ok=True)
+                with open(path, "w", encoding="utf-8") as handle:
+                    handle.write(content)
+            touched.append(path)
+            continue
+        if not dry_run:
+            toren_checkpoints.create_checkpoint([path], "apply_patch", cwd)
+        try:
+            with open(path, encoding="utf-8") as handle:
+                original = handle.read()
+        except FileNotFoundError:
+            original = ""
+        updated = _apply_update_lines(original, hunk_lines)
+        if not dry_run:
+            parent = os.path.dirname(path)
+            if parent:
+                os.makedirs(parent, exist_ok=True)
+            with open(path, "w", encoding="utf-8") as handle:
+                handle.write(updated)
+        touched.append(path)
+    return touched
+
+
+def run_archive(action: str, path: str, args: dict, cwd: str) -> str:
+    import tarfile
+    import zipfile
+
+    action = (action or "list").lower()
+    if action == "list":
+        if tarfile.is_tarfile(path):
+            with tarfile.open(path, "r:*") as archive:
+                names = archive.getnames()
+            return "\n".join(names) or "(empty archive)"
+        with zipfile.ZipFile(path) as archive:
+            return "\n".join(archive.namelist()) or "(empty archive)"
+
+    if action == "create":
+        sources = args.get("sources") or args.get("files") or []
+        if isinstance(sources, str):
+            sources = [sources]
+        if not sources:
+            return "No sources provided."
+        fmt = str(args.get("format") or "").lower()
+        if not fmt:
+            lower = path.lower()
+            if lower.endswith((".tar.gz", ".tgz")):
+                fmt = "tar.gz"
+            elif lower.endswith((".tar.bz2", ".tbz2")):
+                fmt = "tar.bz2"
+            elif lower.endswith((".tar",)):
+                fmt = "tar"
+            else:
+                fmt = "zip"
+        resolved_sources = [os.path.abspath(os.path.join(cwd, os.path.expanduser(str(s)))) for s in sources]
+        if fmt == "zip":
+            with zipfile.ZipFile(path, "w", zipfile.ZIP_DEFLATED) as archive:
+                for source in resolved_sources:
+                    if os.path.isdir(source):
+                        for root, _dirs, files in os.walk(source):
+                            for filename in files:
+                                full = os.path.join(root, filename)
+                                arc = os.path.relpath(full, os.path.dirname(source) if os.path.isfile(source) else os.path.dirname(source.rstrip("/")) or ".")
+                                archive.write(full, arc)
+                    elif os.path.isfile(source):
+                        archive.write(source, os.path.basename(source))
+        else:
+            mode = "w:gz" if fmt == "tar.gz" else ("w:bz2" if fmt == "tar.bz2" else "w")
+            with tarfile.open(path, mode) as archive:
+                for source in resolved_sources:
+                    archive.add(source, arcname=os.path.basename(source.rstrip("/")))
+        return f"created {path} from {len(resolved_sources)} source(s)"
+
+    if action == "extract":
+        destination = str(args.get("destination") or args.get("dest") or os.path.join(cwd, os.path.splitext(os.path.basename(path))[0]))
+        destination = os.path.abspath(os.path.join(cwd, os.path.expanduser(destination)))
+        os.makedirs(destination, exist_ok=True)
+        extracted: list[str] = []
+        if tarfile.is_tarfile(path):
+            with tarfile.open(path, "r:*") as archive:
+                for member in archive.getmembers():
+                    if member.issym() or member.islnk() or member.isdev():
+                        continue
+                    target = os.path.abspath(os.path.join(destination, member.name))
+                    if os.path.commonpath([destination, target]) != destination:
+                        raise ValueError(f"unsafe archive member: {member.name}")
+                    if member.isdir():
+                        os.makedirs(target, exist_ok=True)
+                        continue
+                    parent = os.path.dirname(target)
+                    if parent:
+                        os.makedirs(parent, exist_ok=True)
+                    source = archive.extractfile(member)
+                    if source is None:
+                        continue
+                    with open(target, "wb") as handle:
+                        handle.write(source.read())
+                    extracted.append(member.name)
+        else:
+            with zipfile.ZipFile(path) as archive:
+                for info in archive.infolist():
+                    target = os.path.abspath(os.path.join(destination, info.filename))
+                    if os.path.commonpath([destination, target]) != destination:
+                        raise ValueError(f"unsafe archive member: {info.filename}")
+                    if info.is_dir():
+                        os.makedirs(target, exist_ok=True)
+                        continue
+                    parent = os.path.dirname(target)
+                    if parent:
+                        os.makedirs(parent, exist_ok=True)
+                    with archive.open(info) as source, open(target, "wb") as handle:
+                        handle.write(source.read())
+                    extracted.append(info.filename)
+        return f"extracted {len(extracted)} file(s) to {destination}"
+
+    raise ValueError(f"unknown archive action: {action}")
+
+
+def system_info_text(include_env: bool = False) -> str:
+    import platform
+    import shutil
+
+    lines = [
+        f"platform: {platform.platform()}",
+        f"python: {platform.python_version()} ({sys.executable})",
+        f"cwd: {os.getcwd()}",
+        f"toren version: {VERSION}",
+        f"config path: {CONFIG_PATH}",
+        f"sessions dir: {SESSIONS_DIR}",
+        f"checkpoints dir: {toren_checkpoints.checkpoints_dir()}",
+        f"plugins: {', '.join(toren_plugins.PLUGIN_LOADED) or '(none)'}",
+        f"tools: {len(all_tools())}",
+    ]
+    try:
+        usage = shutil.disk_usage(os.getcwd())
+        lines.append(f"disk: {toren_checkpoints._human_bytes if False else _human_bytes(usage.free)} free of {_human_bytes(usage.total)}")
+    except Exception:
+        pass
+    if include_env:
+        secret_markers = ("KEY", "TOKEN", "SECRET", "PASSWORD", "PASSWD", "CREDENTIAL")
+        lines.append("environment:")
+        for key in sorted(os.environ):
+            if any(marker in key.upper() for marker in secret_markers):
+                continue
+            lines.append(f"  {key}={os.environ.get(key, '')}")
+    return "\n".join(lines)
+
+
+def _human_bytes(value: Any) -> str:
+    try:
+        size = float(value)
+    except (TypeError, ValueError):
+        return "0 B"
+    for unit in ("B", "KiB", "MiB", "GiB", "TiB"):
+        if abs(size) < 1024 or unit == "TiB":
+            if unit == "B":
+                return f"{int(size)} B"
+            return f"{size:.1f} {unit}"
+        size /= 1024.0
+    return f"{size:.1f} TiB"
 
 
 if __name__ == "__main__":
