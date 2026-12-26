@@ -1,13 +1,28 @@
 const DEFAULT_UPSTREAM = "https://api.tokenrouter.com";
-const DEFAULT_DAILY_TOKEN_LIMIT = 1_000_000_000;
-const LIMIT_MESSAGE = "you hit your free toren limit. Wait untill tomorrow to continue";
+const DEFAULT_HOURLY_TOKEN_LIMIT = 10_000_000;
+const DEFAULT_MONTHLY_TOKEN_LIMIT = 100_000_000;
+const HOURLY_LIMIT_MESSAGE = "you hit your hourly free toren limit. Wait until the next hour to continue";
+const MONTHLY_LIMIT_MESSAGE = "you hit your monthly free toren limit. Wait until next month to continue";
 const TOS_NOTICE = "by using this API you accept the toren tos: https://toren-ai.csomeone301.workers.dev/tos";
+const SESSION_TTL_SECONDS = 60 * 24 * 60 * 60;
+const MAX_AUTH_BYTES = 16 * 1024;
+const MIN_PASSWORD_LENGTH = 8;
+const MAX_PASSWORD_LENGTH = 256;
+const MAX_EMAIL_LENGTH = 254;
+const PBKDF2_ITERATIONS = 100000;
+const HOUR_COUNTER_TTL_SECONDS = 2 * 60 * 60;
+const MONTH_COUNTER_TTL_SECONDS = 32 * 24 * 60 * 60;
 const FREE_MODEL_FALLBACK = [
   "deepseek/deepseek-v4.1-flash-1214-free",
   "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free",
 ];
 const FREE_MODELS_TTL_MS = 5 * 60 * 1000;
 const FREE_MODELS_RETRY_MS = 60 * 1000;
+const TELEMETRY_PATH = "/telementry/bughelp";
+const TELEMETRY_ALIAS_PATH = "/telemetry/bughelp";
+const MAX_TELEMETRY_BYTES = 1024 * 1024;
+const MAX_TELEMETRY_BATCH_EVENTS = 200;
+const TELEMETRY_TTL_SECONDS = 30 * 24 * 60 * 60;
 let freeModelsCache = { expires: 0, upstream: "", ids: null };
 
 const TOS_HTML = `<!doctype html>
@@ -48,12 +63,16 @@ const TOS_HTML = `<!doctype html>
       <h2>No abuse</h2>
       <p>You may not abuse the service. Abuse includes automated or excessive traffic intended to disrupt service, denial-of-service behavior, scraping or probing beyond normal use, fraud, malware, harassment, illegal activity, or using the API in a way that harms others or the service.</p>
 
+      <h2>Accounts</h2>
+      <p>You must create a Toren AI account before using the API. Your usage is tied to your account. Keep your account password and session token private. You are responsible for activity under your account.</p>
+
       <h2>Data and privacy</h2>
-      <p>By using the API, you consent to collection of your IP address and a device fingerprint derived from request metadata for security, abuse prevention, rate limiting, and service operation. We will never sell your data.</p>
-      <p>Usage data is stored encrypted. If you do not use Toren for 30 days, this data is deleted. After you use Toren for 30 days, your data is locked in.</p>
+      <p>By using the API, you consent to collection of your account email, hashed password, account usage, IP address, and a device fingerprint derived from request metadata for security, abuse prevention, rate limiting, and service operation. We will never sell your data.</p>
+      <p>Account records, usage counters, and per-IP security records are stored encrypted. Unlocked per-IP security records are deleted after 30 days of inactivity; after 30 days of use they are locked in. Account records remain stored encrypted while your account exists.</p>
+      <p>CLI telemetry is optional and off by default. If you turn it on with <code>toren telemetry on</code>, the CLI sends detailed bug-help events to <code>/telementry/bughelp</code>. Turn it off any time with <code>toren telemetry off</code>. Telemetry records are stored encrypted and expire after 30 days.</p>
 
       <h2>Service limits</h2>
-      <p>The free service is subject to limits, including a per-IP daily token limit. Limits may change to protect the service.</p>
+      <p>The free account plan includes up to 100,000,000 tokens per calendar month and 10,000,000 tokens per UTC hour. Usage is tracked per account. Limits may change to protect the service.</p>
 
       <h2>Availability</h2>
       <p>The API is provided as-is and may change, be limited, or be unavailable at any time.</p>
@@ -92,14 +111,24 @@ const LANDING_HTML = `<!doctype html>
     <main>
       <p class="eyebrow">OpenAI-compatible free API</p>
       <h1>Toren AI</h1>
-      <p>A free, OpenAI-compatible AI proxy built by the toren AI team. Anyone can use it to get started right away.</p>
+      <p>A free, OpenAI-compatible AI proxy built by the toren AI team. Create a free account to use it: 100 million tokens per month and 10 million tokens per hour.</p>
+      <div class="label">Get started</div>
+      <pre><code>toren signup
+toren signin
+toren account</code></pre>
+      <div class="label">API auth endpoints</div>
+      <pre><code>POST /auth/signup {"email":"you@example.com","password":"at-least-8-chars"}
+POST /auth/signin {"email":"you@example.com","password":"your-password"}
+GET  /auth/me      (Authorization: Bearer &lt;session token&gt;)
+POST /auth/logout  (Authorization: Bearer &lt;session token&gt;)</code></pre>
       <div class="label">Example</div>
       <pre><code>curl https://toren-ai.csomeone301.workers.dev/v1/chat/completions \\
+  -H "Authorization: Bearer $TOREN_AI_TOKEN" \\
   -H "Content-Type: application/json" \\
   -d '{"model":"deepseek/deepseek-v4.1-flash-1214-free","messages":[{"role":"user","content":"Hello"}]}'</code></pre>
       <div class="links">
         <a href="/tos">Terms of Service</a>
-        <a href="https://github.com/wigmastrrrrrrrrjr/toren">GitHub</a>
+        <a href="https://github.com/wigmastrrrrrrjr/toren">GitHub</a>
       </div>
       <footer>By using this API you accept the <a href="/tos">Toren Terms of Service</a>. Built by the toren AI team.</footer>
     </main>
@@ -110,8 +139,9 @@ function corsHeaders(request, env) {
   const allowed = String(env.ALLOWED_ORIGIN || "*").trim() || "*";
   return {
     "access-control-allow-origin": allowed,
-    "access-control-allow-methods": "GET, POST, OPTIONS",
-    "access-control-allow-headers": "Authorization, Content-Type, X-Requested-With",
+    "access-control-allow-methods": "GET, POST, DELETE, OPTIONS",
+    "access-control-allow-headers": "Authorization, Content-Type, X-Requested-With, X-Telemetry-Key",
+    "access-control-expose-headers": "x-toren-tos, x-toren-limit-tokens, x-toren-used-tokens, x-toren-remaining-tokens, x-toren-limit-reset, x-toren-hourly-limit-tokens, x-toren-hourly-used-tokens, x-toren-hourly-remaining-tokens, x-toren-hourly-limit-reset, x-toren-monthly-limit-tokens, x-toren-monthly-used-tokens, x-toren-monthly-remaining-tokens, x-toren-monthly-limit-reset",
     "access-control-max-age": "86400",
     vary: "Origin",
   };
@@ -170,56 +200,130 @@ function clientIp(request) {
   );
 }
 
-function utcDay() {
-  return new Date().toISOString().slice(0, 10);
+function utcHour() {
+  return new Date().toISOString().slice(0, 13);
 }
 
-function nextUtcMidnight() {
+function nextUtcHour() {
   const now = new Date();
-  const next = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate() + 1));
+  const next = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate(), now.getUTCHours() + 1));
   return next.toISOString();
 }
 
-function dailyLimit(env) {
-  const raw = Number(String(env.DAILY_TOKEN_LIMIT || DEFAULT_DAILY_TOKEN_LIMIT).trim());
+function utcMonth() {
+  return new Date().toISOString().slice(0, 7);
+}
+
+function nextUtcMonth() {
+  const now = new Date();
+  const next = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth() + 1, 1));
+  return next.toISOString();
+}
+
+function positiveLimit(value, fallback) {
+  const raw = Number(String(value || "").trim());
   if (Number.isFinite(raw) && raw > 0) return Math.floor(raw);
-  return DEFAULT_DAILY_TOKEN_LIMIT;
+  return fallback;
 }
 
-function limitKey(ip) {
-  return "tokens:" + utcDay() + ":" + ip;
+function hourlyLimit(env) {
+  return positiveLimit(env.HOURLY_TOKEN_LIMIT, DEFAULT_HOURLY_TOKEN_LIMIT);
 }
 
-async function getUsedTokens(env, ip) {
+function monthlyLimit(env) {
+  return positiveLimit(env.MONTHLY_TOKEN_LIMIT, DEFAULT_MONTHLY_TOKEN_LIMIT);
+}
+
+function usageKey(accountId, windowName, windowValue) {
+  return "usage:" + accountId + ":" + windowName + ":" + windowValue;
+}
+
+async function readCounter(env, key) {
   if (!env.LIMITS) return 0;
-  const value = await env.LIMITS.get(limitKey(ip));
-  const num = Number(value || "0");
-  return Number.isFinite(num) && num > 0 ? num : 0;
+  const raw = await env.LIMITS.get(key);
+  if (!raw) return 0;
+  try {
+    const decrypted = await decryptJson(env, JSON.parse(raw));
+    const num = Number(decrypted && decrypted.value);
+    if (Number.isFinite(num) && num > 0) return Math.floor(num);
+  } catch (_) {}
+  const fallback = Number(raw);
+  return Number.isFinite(fallback) && fallback > 0 ? Math.floor(fallback) : 0;
 }
 
-async function addUsedTokens(env, ip, tokens) {
+async function addCounter(env, key, tokens, ttl) {
   if (!env.LIMITS || !Number.isFinite(tokens) || tokens <= 0) return;
-  const key = limitKey(ip);
-  const current = await getUsedTokens(env, ip);
+  const current = await readCounter(env, key);
   const next = Math.max(0, Math.floor(current + tokens));
-  await env.LIMITS.put(key, String(next), { expirationTtl: 172800 });
+  const encrypted = await encryptJson(env, { value: next });
+  if (!encrypted) return;
+  await env.LIMITS.put(key, JSON.stringify(encrypted), { expirationTtl: ttl });
 }
 
-function limitHeaders(used, limit) {
-  const remaining = Math.max(0, limit - used);
+async function getAccountUsage(env, accountId) {
+  const hourlyUsed = await readCounter(env, usageKey(accountId, "hour", utcHour()));
+  const monthlyUsed = await readCounter(env, usageKey(accountId, "month", utcMonth()));
+  const hLimit = hourlyLimit(env);
+  const mLimit = monthlyLimit(env);
   return {
-    "x-toren-limit-tokens": String(limit),
-    "x-toren-used-tokens": String(used),
-    "x-toren-remaining-tokens": String(remaining),
-    "x-toren-limit-reset": nextUtcMidnight(),
+    hourly: {
+      limit: hLimit,
+      used: hourlyUsed,
+      remaining: Math.max(0, hLimit - hourlyUsed),
+      reset: nextUtcHour(),
+    },
+    monthly: {
+      limit: mLimit,
+      used: monthlyUsed,
+      remaining: Math.max(0, mLimit - monthlyUsed),
+      reset: nextUtcMonth(),
+    },
   };
 }
 
-function limitError(request, env, used, limit) {
+async function addAccountUsage(env, accountId, tokens) {
+  if (!env.LIMITS || !Number.isFinite(tokens) || tokens <= 0) return;
+  await addCounter(env, usageKey(accountId, "hour", utcHour()), tokens, HOUR_COUNTER_TTL_SECONDS);
+  await addCounter(env, usageKey(accountId, "month", utcMonth()), tokens, MONTH_COUNTER_TTL_SECONDS);
+}
+
+function limitHeaders(usage) {
+  const hourly = usage.hourly;
+  const monthly = usage.monthly;
+  return {
+    "x-toren-limit-tokens": String(hourly.limit),
+    "x-toren-used-tokens": String(hourly.used),
+    "x-toren-remaining-tokens": String(hourly.remaining),
+    "x-toren-limit-reset": hourly.reset,
+    "x-toren-hourly-limit-tokens": String(hourly.limit),
+    "x-toren-hourly-used-tokens": String(hourly.used),
+    "x-toren-hourly-remaining-tokens": String(hourly.remaining),
+    "x-toren-hourly-limit-reset": hourly.reset,
+    "x-toren-monthly-limit-tokens": String(monthly.limit),
+    "x-toren-monthly-used-tokens": String(monthly.used),
+    "x-toren-monthly-remaining-tokens": String(monthly.remaining),
+    "x-toren-monthly-limit-reset": monthly.reset,
+  };
+}
+
+function limitError(request, env, usage, windowName) {
+  const which = windowName === "monthly" ? usage.monthly : usage.hourly;
+  const code = windowName === "monthly" ? "monthly_token_limit" : "hourly_token_limit";
+  const message = windowName === "monthly" ? MONTHLY_LIMIT_MESSAGE : HOURLY_LIMIT_MESSAGE;
   return json(
-    { error: { message: LIMIT_MESSAGE, type: "rate_limit_error", code: "daily_token_limit", limit_tokens: limit, used_tokens: used, reset_at: nextUtcMidnight() } },
+    {
+      error: {
+        message,
+        type: "rate_limit_error",
+        code,
+        window: windowName === "monthly" ? "monthly" : "hourly",
+        limit_tokens: which.limit,
+        used_tokens: which.used,
+        reset_at: which.reset,
+      },
+    },
     429,
-    limitHeaders(used, limit),
+    limitHeaders(usage),
     request,
     env,
   );
@@ -447,6 +551,460 @@ async function decryptJson(env, payload) {
   }
 }
 
+async function readRequestBody(request, maxBytes) {
+  const declared = Number(request.headers.get("content-length") || "0");
+  if (Number.isFinite(declared) && declared > maxBytes) {
+    return { tooLarge: true, text: "" };
+  }
+  if (!request.body) return { tooLarge: false, text: "" };
+  const reader = request.body.getReader();
+  const chunks = [];
+  let total = 0;
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (!value) continue;
+      total += value.byteLength;
+      if (total > maxBytes) {
+        try {
+          await reader.cancel();
+        } catch (_) {}
+        return { tooLarge: true, text: "" };
+      }
+      chunks.push(value);
+    }
+  } finally {
+    try {
+      reader.releaseLock();
+    } catch (_) {}
+  }
+  const merged = new Uint8Array(total);
+  let offset = 0;
+  for (const chunk of chunks) {
+    merged.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return { tooLarge: false, text: new TextDecoder().decode(merged) };
+}
+
+function bytesToBase64Url(bytes) {
+  return bytesToBase64(bytes).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+}
+
+function randomId(bytesLength = 16) {
+  const bytes = crypto.getRandomValues(new Uint8Array(bytesLength));
+  return Array.from(bytes).map((b) => b.toString(16).padStart(2, "0")).join("");
+}
+
+function timingSafeEqualText(a, b) {
+  const left = String(a || "");
+  const right = String(b || "");
+  let diff = left.length ^ right.length;
+  const max = Math.max(left.length, right.length);
+  for (let i = 0; i < max; i += 1) {
+    diff |= (left.charCodeAt(i) || 0) ^ (right.charCodeAt(i) || 0);
+  }
+  return diff === 0;
+}
+
+async function hashPassword(password, saltBytes, iterations = PBKDF2_ITERATIONS) {
+  const material = await crypto.subtle.importKey(
+    "raw",
+    new TextEncoder().encode(password),
+    "PBKDF2",
+    false,
+    ["deriveBits"],
+  );
+  const bits = await crypto.subtle.deriveBits(
+    { name: "PBKDF2", salt: saltBytes, iterations, hash: "SHA-256" },
+    material,
+    256,
+  );
+  return bytesToBase64(new Uint8Array(bits));
+}
+
+function normalizeEmail(value) {
+  return String(value || "").trim().toLowerCase();
+}
+
+function validEmail(email) {
+  return email.length > 0 && email.length <= MAX_EMAIL_LENGTH && /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email);
+}
+
+function methodNotAllowed(request, env, allow) {
+  return json(
+    { error: { message: "Method not allowed", type: "invalid_request_error" } },
+    405,
+    { allow },
+    request,
+    env,
+  );
+}
+
+function authError(status, message, code, request, env) {
+  const type = status >= 500
+    ? "server_error"
+    : status === 401
+      ? "authentication_error"
+      : "invalid_request_error";
+  return json({ error: { message, type, code } }, status, {}, request, env);
+}
+
+async function emailIndexKey(email) {
+  return "account-email:" + (await sha256Hex(normalizeEmail(email)));
+}
+
+async function loadAccountById(env, id) {
+  if (!env.LIMITS || !id) return null;
+  const raw = await env.LIMITS.get("account:" + id);
+  if (!raw) return null;
+  try {
+    return await decryptJson(env, JSON.parse(raw));
+  } catch (_) {
+    return null;
+  }
+}
+
+function publicAccount(account) {
+  return { id: account.id, email: account.email, created_at: account.created_at };
+}
+
+async function createSession(env, accountId) {
+  const token = bytesToBase64Url(crypto.getRandomValues(new Uint8Array(32)));
+  const now = Date.now();
+  const record = {
+    account_id: accountId,
+    created_at: now,
+    expires_at: now + SESSION_TTL_SECONDS * 1000,
+  };
+  await env.LIMITS.put("session:" + (await sha256Hex(token)), JSON.stringify(record), {
+    expirationTtl: SESSION_TTL_SECONDS,
+  });
+  return { token, expiresAt: record.expires_at };
+}
+
+async function authenticate(request, env) {
+  if (!env.LIMITS) {
+    return { ok: false, status: 503, code: "server_error", message: "Account storage is not configured." };
+  }
+  const token = bearerToken(request);
+  if (!token) {
+    return {
+      ok: false,
+      status: 401,
+      code: "account_required",
+      message:
+        "Toren AI requires an account. Create one with `toren signup` (or POST /auth/signup), or sign in with `toren signin` (or POST /auth/signin). Free accounts include 100M tokens/month and 10M tokens/hour.",
+    };
+  }
+  const raw = await env.LIMITS.get("session:" + (await sha256Hex(token)));
+  if (!raw) {
+    return {
+      ok: false,
+      status: 401,
+      code: "invalid_account_token",
+      message: "Your Toren AI session is invalid or expired. Run `toren signin` (or POST /auth/signin) to sign in again.",
+    };
+  }
+  let session = null;
+  try {
+    session = JSON.parse(raw);
+  } catch (_) {
+    session = null;
+  }
+  if (!session || !session.account_id || (session.expires_at && Number(session.expires_at) <= Date.now())) {
+    return {
+      ok: false,
+      status: 401,
+      code: "invalid_account_token",
+      message: "Your Toren AI session is invalid or expired. Run `toren signin` (or POST /auth/signin) to sign in again.",
+    };
+  }
+  const account = await loadAccountById(env, session.account_id);
+  if (!account) {
+    return {
+      ok: false,
+      status: 401,
+      code: "invalid_account_token",
+      message: "Your Toren AI account was not found. Run `toren signin` (or POST /auth/signin) to sign in again.",
+    };
+  }
+  return { ok: true, account, token };
+}
+
+async function parseAuthBody(request, env) {
+  const body = await readRequestBody(request, MAX_AUTH_BYTES);
+  if (body.tooLarge) {
+    return { error: authError(413, "Account request is too large.", "payload_too_large", request, env) };
+  }
+  let data;
+  try {
+    data = body.text ? JSON.parse(body.text) : null;
+  } catch (_) {
+    return { error: authError(400, "Invalid JSON request body.", "invalid_json", request, env) };
+  }
+  if (!data || typeof data !== "object" || Array.isArray(data)) {
+    return { error: authError(400, "Account request must be a JSON object.", "invalid_json", request, env) };
+  }
+  return { data };
+}
+
+async function handleAuth(request, env) {
+  const url = new URL(request.url);
+  const method = request.method.toUpperCase();
+  const path = url.pathname.replace(/\/+$/, "") || "/";
+
+  if (path === "/auth/signup") {
+    if (method !== "POST") return methodNotAllowed(request, env, "POST");
+    if (!String(env.DATA_KEY || "").trim()) {
+      return authError(503, "Account encryption is not configured.", "server_error", request, env);
+    }
+    if (!env.LIMITS) {
+      return authError(503, "Account storage is not configured.", "server_error", request, env);
+    }
+    const parsed = await parseAuthBody(request, env);
+    if (parsed.error) return parsed.error;
+    const data = parsed.data;
+    const email = normalizeEmail(data.email);
+    const password = typeof data.password === "string" ? data.password : "";
+    if (!validEmail(email)) {
+      return authError(400, "Enter a valid email address.", "invalid_email", request, env);
+    }
+    if (password.length < MIN_PASSWORD_LENGTH) {
+      return authError(400, "Password must be at least " + MIN_PASSWORD_LENGTH + " characters.", "weak_password", request, env);
+    }
+    if (password.length > MAX_PASSWORD_LENGTH) {
+      return authError(400, "Password is too long.", "invalid_password", request, env);
+    }
+    const indexKey = await emailIndexKey(email);
+    const existing = await env.LIMITS.get(indexKey);
+    if (existing) {
+      return authError(409, "An account with this email already exists. Sign in with `toren signin` (or POST /auth/signin).", "email_taken", request, env);
+    }
+    const id = randomId(16);
+    const salt = crypto.getRandomValues(new Uint8Array(16));
+    const passwordHash = await hashPassword(password, salt);
+    const now = Date.now();
+    const account = {
+      id,
+      email,
+      password_salt: bytesToBase64(salt),
+      password_hash: passwordHash,
+      password_iterations: PBKDF2_ITERATIONS,
+      created_at: now,
+    };
+    const encrypted = await encryptJson(env, account);
+    if (!encrypted) {
+      return authError(503, "Account encryption is not configured.", "server_error", request, env);
+    }
+    await env.LIMITS.put("account:" + id, JSON.stringify(encrypted));
+    await env.LIMITS.put(indexKey, id);
+    const session = await createSession(env, id);
+    const usage = await getAccountUsage(env, id);
+    return json({
+      ok: true,
+      token: session.token,
+      expires_at: session.expiresAt,
+      account: publicAccount(account),
+      usage,
+    }, 201, {}, request, env);
+  }
+
+  if (path === "/auth/signin") {
+    if (method !== "POST") return methodNotAllowed(request, env, "POST");
+    if (!env.LIMITS) {
+      return authError(503, "Account storage is not configured.", "server_error", request, env);
+    }
+    if (!String(env.DATA_KEY || "").trim()) {
+      return authError(503, "Account encryption is not configured.", "server_error", request, env);
+    }
+    const parsed = await parseAuthBody(request, env);
+    if (parsed.error) return parsed.error;
+    const data = parsed.data;
+    const email = normalizeEmail(data.email);
+    const password = typeof data.password === "string" ? data.password : "";
+    if (!email || !password) {
+      return authError(400, "Email and password are required.", "invalid_request", request, env);
+    }
+    const id = await env.LIMITS.get(await emailIndexKey(email));
+    const account = id ? await loadAccountById(env, id) : null;
+    if (!account) {
+      return authError(401, "Invalid email or password.", "invalid_credentials", request, env);
+    }
+    const salt = base64ToBytes(account.password_salt);
+    const iterations = Number(account.password_iterations) || PBKDF2_ITERATIONS;
+    const passwordHash = await hashPassword(password, salt, iterations);
+    if (!timingSafeEqualText(passwordHash, account.password_hash)) {
+      return authError(401, "Invalid email or password.", "invalid_credentials", request, env);
+    }
+    const session = await createSession(env, account.id);
+    const usage = await getAccountUsage(env, account.id);
+    return json({
+      ok: true,
+      token: session.token,
+      expires_at: session.expiresAt,
+      account: publicAccount(account),
+      usage,
+    }, 200, {}, request, env);
+  }
+
+  if (path === "/auth/me") {
+    if (method !== "GET") return methodNotAllowed(request, env, "GET");
+    const auth = await authenticate(request, env);
+    if (!auth.ok) {
+      return json(
+        {
+          error: {
+            message: auth.message,
+            type: auth.status === 401 ? "authentication_error" : "server_error",
+            code: auth.code,
+          },
+        },
+        auth.status,
+        {},
+        request,
+        env,
+      );
+    }
+    const usage = await getAccountUsage(env, auth.account.id);
+    return json({ ok: true, account: publicAccount(auth.account), usage }, 200, {}, request, env);
+  }
+
+  if (path === "/auth/logout") {
+    if (method !== "POST") return methodNotAllowed(request, env, "POST");
+    const token = bearerToken(request);
+    if (!token) {
+      return authError(401, "Missing account token.", "account_required", request, env);
+    }
+    if (env.LIMITS) {
+      await env.LIMITS.delete("session:" + (await sha256Hex(token)));
+    }
+    return json({ ok: true }, 200, {}, request, env);
+  }
+
+  return json({ error: { message: "Not found", type: "not_found" } }, 404, {}, request, env);
+}
+
+function telemetryReadKey(env) {
+  return String(env.TELEMETRY_KEY || env.DATA_KEY || "").trim();
+}
+
+function telemetryAuthorized(request, env) {
+  const expected = telemetryReadKey(env);
+  if (!expected) return { ok: false, status: 503, message: "Telemetry read key is not configured." };
+  const provided = (
+    request.headers.get("x-telemetry-key") ||
+    bearerToken(request) ||
+    ""
+  ).trim();
+  if (!provided || provided !== expected) {
+    return { ok: false, status: 401, message: "Invalid telemetry key." };
+  }
+  return { ok: true };
+}
+
+function telemetryId() {
+  if (typeof crypto.randomUUID === "function") return crypto.randomUUID();
+  const bytes = crypto.getRandomValues(new Uint8Array(12));
+  return Array.from(bytes).map((b) => b.toString(16).padStart(2, "0")).join("");
+}
+
+async function handleTelemetry(request, env, ctx, url) {
+  const method = request.method.toUpperCase();
+  if (method === "POST") {
+    if (!env.LIMITS) {
+      return json({ error: { message: "Telemetry storage is not configured.", type: "server_error" } }, 503, {}, request, env);
+    }
+    const body = await readRequestBody(request, MAX_TELEMETRY_BYTES);
+    if (body.tooLarge) {
+      return json({ error: { message: "Telemetry payload is too large.", type: "invalid_request_error" } }, 413, {}, request, env);
+    }
+    let payload;
+    try {
+      payload = body.text ? JSON.parse(body.text) : null;
+    } catch (_) {
+      return json({ error: { message: "Invalid JSON telemetry payload.", type: "invalid_request_error" } }, 400, {}, request, env);
+    }
+    if (!payload || typeof payload !== "object" || Array.isArray(payload)) {
+      return json({ error: { message: "Telemetry payload must be a JSON object.", type: "invalid_request_error" } }, 400, {}, request, env);
+    }
+    if (payload.events !== undefined && !Array.isArray(payload.events)) {
+      return json({ error: { message: "Telemetry events must be an array.", type: "invalid_request_error" } }, 400, {}, request, env);
+    }
+    const events = Array.isArray(payload.events) ? payload.events : [];
+    if (events.length > MAX_TELEMETRY_BATCH_EVENTS) {
+      return json({ error: { message: "Too many telemetry events in one batch.", type: "invalid_request_error" } }, 413, {}, request, env);
+    }
+    const record = {
+      received_at: Date.now(),
+      ip: clientIp(request),
+      fingerprint: deviceFingerprint(request),
+      user_agent: request.headers.get("user-agent") || "",
+      payload,
+    };
+    const encrypted = await encryptJson(env, record);
+    if (!encrypted) {
+      return json({ error: { message: "Telemetry encryption is not configured.", type: "server_error" } }, 503, {}, request, env);
+    }
+    const id = telemetryId();
+    const key = "telemetry:" + String(Date.now()).padStart(13, "0") + ":" + id;
+    await env.LIMITS.put(key, JSON.stringify(encrypted), { expirationTtl: TELEMETRY_TTL_SECONDS });
+    if (ctx && typeof ctx.waitUntil === "function") {
+      ctx.waitUntil(recordUsage(env, request).catch(() => {}));
+    }
+    return json({ ok: true, id, events: events.length }, 200, {}, request, env);
+  }
+
+  if (method === "GET") {
+    const auth = telemetryAuthorized(request, env);
+    if (!auth.ok) {
+      return json({ error: { message: auth.message, type: auth.status === 401 ? "authentication_error" : "server_error" } }, auth.status, {}, request, env);
+    }
+    if (!env.LIMITS) {
+      return json({ error: { message: "Telemetry storage is not configured.", type: "server_error" } }, 503, {}, request, env);
+    }
+    const rawLimit = Number(url.searchParams.get("limit") || "50");
+    const limit = Number.isFinite(rawLimit) ? Math.max(1, Math.min(200, Math.floor(rawLimit))) : 50;
+    const listed = await env.LIMITS.list({ prefix: "telemetry:", limit: 1000 });
+    const allKeys = (listed.keys || []).map((entry) => entry.name).sort();
+    const keys = allKeys.slice(-limit).reverse();
+    const records = [];
+    for (const key of keys) {
+      const raw = await env.LIMITS.get(key);
+      if (!raw) continue;
+      try {
+        const decrypted = await decryptJson(env, JSON.parse(raw));
+        if (decrypted) records.push({ key, ...decrypted });
+      } catch (_) {}
+    }
+    return json({ ok: true, count: records.length, totalKeys: allKeys.length, records }, 200, {}, request, env);
+  }
+
+  if (method === "DELETE") {
+    const auth = telemetryAuthorized(request, env);
+    if (!auth.ok) {
+      return json({ error: { message: auth.message, type: auth.status === 401 ? "authentication_error" : "server_error" } }, auth.status, {}, request, env);
+    }
+    if (!env.LIMITS) {
+      return json({ error: { message: "Telemetry storage is not configured.", type: "server_error" } }, 503, {}, request, env);
+    }
+    let deleted = 0;
+    let cursor;
+    do {
+      const listed = await env.LIMITS.list({ prefix: "telemetry:", cursor });
+      for (const entry of listed.keys || []) {
+        await env.LIMITS.delete(entry.name);
+        deleted += 1;
+      }
+      cursor = listed.list_complete ? undefined : listed.cursor;
+    } while (cursor);
+    return json({ ok: true, deleted }, 200, {}, request, env);
+  }
+
+  return json({ error: { message: "Method not allowed", type: "invalid_request_error" } }, 405, { allow: "GET, POST, DELETE, OPTIONS" }, request, env);
+}
+
 function deviceFingerprint(request) {
   const parts = [
     request.headers.get("user-agent") || "",
@@ -519,23 +1077,31 @@ export default {
 
     if (url.pathname === "/health") {
       const keys = parseKeys(env.TOKENROUTER_API_KEYS || env.TOKENROUTER_API_KEY);
-      const ip = clientIp(request);
-      const used = await getUsedTokens(env, ip);
-      const limit = dailyLimit(env);
       return json({
         ok: true,
         name: "toren-ai",
         upstream: env.UPSTREAM_URL || DEFAULT_UPSTREAM,
         hasUpstreamKey: keys.length > 0,
         keyCount: keys.length,
-        authRequired: Boolean(String(env.PROXY_TOKEN || "").trim()),
-        dailyTokenLimit: limit,
-        usedTokens: used,
-        remainingTokens: Math.max(0, limit - used),
-        resetAt: nextUtcMidnight(),
+        accountRequired: true,
+        authRequired: true,
+        hourlyTokenLimit: hourlyLimit(env),
+        monthlyTokenLimit: monthlyLimit(env),
+        signup: "/auth/signup",
+        signin: "/auth/signin",
+        me: "/auth/me",
         tos: "https://toren-ai.csomeone301.workers.dev/tos",
         notice: TOS_NOTICE,
-      }, 200, limitHeaders(used, limit), request, env);
+        telemetry: TELEMETRY_PATH,
+      }, 200, {}, request, env);
+    }
+
+    if (url.pathname === "/auth" || url.pathname.startsWith("/auth/")) {
+      return handleAuth(request, env);
+    }
+
+    if (url.pathname === TELEMETRY_PATH || url.pathname === TELEMETRY_ALIAS_PATH) {
+      return handleTelemetry(request, env, ctx, url);
     }
 
     if (!url.pathname.startsWith("/v1/")) {
@@ -544,24 +1110,34 @@ export default {
 
     ctx.waitUntil(recordUsage(env, request).catch(() => {}));
 
-    const proxyToken = String(env.PROXY_TOKEN || "").trim();
-    if (proxyToken) {
-      const provided = bearerToken(request);
-      if (provided !== proxyToken) {
-        return unauthorized("Missing or invalid proxy token.", request, env);
-      }
+    const auth = await authenticate(request, env);
+    if (!auth.ok) {
+      return json(
+        {
+          error: {
+            message: auth.message,
+            type: auth.status === 401 ? "authentication_error" : "server_error",
+            code: auth.code,
+          },
+        },
+        auth.status,
+        {},
+        request,
+        env,
+      );
     }
 
-    const ip = clientIp(request);
-    const limit = dailyLimit(env);
-    const used = await getUsedTokens(env, ip);
-    if (used >= limit) {
-      return limitError(request, env, used, limit);
+    const usage = await getAccountUsage(env, auth.account.id);
+    if (usage.hourly.used >= usage.hourly.limit) {
+      return limitError(request, env, usage, "hourly");
+    }
+    if (usage.monthly.used >= usage.monthly.limit) {
+      return limitError(request, env, usage, "monthly");
     }
 
     const keys = parseKeys(env.TOKENROUTER_API_KEYS || env.TOKENROUTER_API_KEY);
     if (keys.length === 0) {
-      return json({ error: { message: "Server is missing TOKENROUTER_API_KEYS. Set it with `wrangler secret put TOKENROUTER_API_KEYS`.", type: "server_error" } }, 500, limitHeaders(used, limit), request, env);
+      return json({ error: { message: "Server is missing TOKENROUTER_API_KEYS. Set it with `wrangler secret put TOKENROUTER_API_KEYS`.", type: "server_error" } }, 500, limitHeaders(usage), request, env);
     }
 
     const upstreamBase = String(env.UPSTREAM_URL || DEFAULT_UPSTREAM).trim();
@@ -571,18 +1147,18 @@ export default {
     if (request.method !== "GET" && request.method !== "HEAD") {
       const contentType = (request.headers.get("content-type") || "").toLowerCase();
       if (!contentType.includes("application/json")) {
-        return json({ error: { message: "The Toren free plan only supports JSON API requests.", type: "invalid_request_error" } }, 400, limitHeaders(used, limit), request, env);
+        return json({ error: { message: "The Toren free plan only supports JSON API requests.", type: "invalid_request_error" } }, 400, limitHeaders(usage), request, env);
       }
       const rawBody = await request.text();
       let payload;
       try {
         payload = JSON.parse(rawBody);
       } catch (_) {
-        return json({ error: { message: "Invalid JSON request body.", type: "invalid_request_error" } }, 400, limitHeaders(used, limit), request, env);
+        return json({ error: { message: "Invalid JSON request body.", type: "invalid_request_error" } }, 400, limitHeaders(usage), request, env);
       }
       const model = payload && typeof payload === "object" && typeof payload.model === "string" ? payload.model.trim() : "";
       if (!model) {
-        return json({ error: { message: "model is required.", type: "invalid_request_error" } }, 400, limitHeaders(used, limit), request, env);
+        return json({ error: { message: "model is required.", type: "invalid_request_error" } }, 400, limitHeaders(usage), request, env);
       }
       if (!freeModelSet.has(model)) {
         return json({
@@ -591,7 +1167,7 @@ export default {
             type: "invalid_request_error",
             code: "model_not_free",
           },
-        }, 403, limitHeaders(used, limit), request, env);
+        }, 403, limitHeaders(usage), request, env);
       }
       upstreamBody = rawBody;
     }
@@ -609,12 +1185,12 @@ export default {
         redirect: "follow",
       });
     } catch (error) {
-      return json({ error: { message: "Upstream request failed: " + (error && error.message ? error.message : String(error)), type: "upstream_error" } }, 502, limitHeaders(used, limit), request, env);
+      return json({ error: { message: "Upstream request failed: " + (error && error.message ? error.message : String(error)), type: "upstream_error" } }, 502, limitHeaders(usage), request, env);
     }
 
     const responseHeaders = new Headers(upstreamResponse.headers);
     for (const [key, value] of Object.entries(withCommonHeaders({}, request, env))) responseHeaders.set(key, value);
-    for (const [key, value] of Object.entries(limitHeaders(used, limit))) responseHeaders.set(key, value);
+    for (const [key, value] of Object.entries(limitHeaders(usage))) responseHeaders.set(key, value);
 
     let response = new Response(upstreamResponse.body, { status: upstreamResponse.status, statusText: upstreamResponse.statusText, headers: responseHeaders });
     const modelsPath = url.pathname.replace(/\/+$/, "");
@@ -624,10 +1200,12 @@ export default {
 
     const contentType = (response.headers.get("content-type") || "").toLowerCase();
     if (contentType.includes("text/event-stream")) {
-      response = trackStreamingTokens(response, async (tokens) => { await addUsedTokens(env, ip, tokens); });
+      response = trackStreamingTokens(response, async (tokens) => {
+        ctx.waitUntil(addAccountUsage(env, auth.account.id, tokens).catch(() => {}));
+      });
     } else {
       const tokens = await countTokensFromJson(response);
-      if (tokens > 0) ctx.waitUntil(addUsedTokens(env, ip, tokens));
+      if (tokens > 0) ctx.waitUntil(addAccountUsage(env, auth.account.id, tokens).catch(() => {}));
     }
 
     return response;

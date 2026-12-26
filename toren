@@ -14,6 +14,9 @@ Features:
   Credentials come from the environment or ~/.config/puter/token, never from
   this file. `toren login` (or `/login` in the TUI) opens a localhost page with
   Puter.js, signs in through Puter, and saves the token.
+- Toren AI accounts (100M tokens/month, 10M tokens/hour) with
+  `toren signup`, `toren signin`, `toren account`, and `toren signout`.
+- Opt-in bug-help telemetry (off by default) with `toren telemetry on|off`.
 
 Standard library only (the optional local proxy uses Node.js 18+).
 """
@@ -41,6 +44,7 @@ import subprocess
 import sys
 import threading
 import time
+import traceback
 import urllib.error
 import urllib.request
 from urllib.parse import quote, urlparse
@@ -50,6 +54,8 @@ if _HERE not in sys.path:
     sys.path.insert(0, _HERE)
 
 from toren_platform import IS_WINDOWS, RawInput, kill_process, shell_command
+import toren_account
+import toren_telemetry
 
 if not IS_WINDOWS:
     import termios
@@ -58,7 +64,7 @@ if not IS_WINDOWS:
 # Configuration and palette
 # ---------------------------------------------------------------------------
 
-VERSION = "1.3.1"
+VERSION = "1.4.0"
 INSTALL_URL = (
     "https://github.com/wigmastrrrrrrrrjr/toren/releases/latest/download/install.sh"
 )
@@ -538,6 +544,130 @@ def new_session_state() -> dict:
     return {"id": None, "title": "", "created": None}
 
 
+_TELEMETRY_STARTED = False
+_TELEMETRY_EXIT_REGISTERED = False
+_PROCESS_START = time.monotonic()
+
+
+def telemetry_register_exit() -> None:
+    global _TELEMETRY_EXIT_REGISTERED
+    if _TELEMETRY_EXIT_REGISTERED:
+        return
+    _TELEMETRY_EXIT_REGISTERED = True
+
+    def on_exit() -> None:
+        telemetry_emit(
+            "cli_exit",
+            uptime_seconds=round(time.monotonic() - _PROCESS_START, 3),
+            session_id=STATE.get("session", {}).get("id"),
+            model=STATE.get("model", ""),
+        )
+
+    atexit.register(on_exit)
+
+
+def telemetry_emit(event: str, **data) -> None:
+    try:
+        toren_telemetry.emit(event, **data)
+    except Exception:
+        pass
+
+
+def telemetry_context_update(**fields) -> None:
+    try:
+        client = toren_telemetry.get_client()
+        if client is not None:
+            client.update_context(**fields)
+    except Exception:
+        pass
+
+
+def telemetry_start(command: str = "run") -> None:
+    global _TELEMETRY_STARTED
+    try:
+        cfg = load_config()
+        enabled = toren_telemetry.is_enabled(cfg=cfg)
+        context = toren_telemetry.base_context(VERSION, command=command)
+        context["cwd"] = os.getcwd()
+        toren_telemetry.configure(
+            enabled=enabled,
+            url=toren_telemetry.resolve_url(),
+            context=context,
+            version=VERSION,
+        )
+        if enabled:
+            toren_telemetry.install_excepthooks()
+            toren_telemetry.register_atexit()
+            telemetry_register_exit()
+        _TELEMETRY_STARTED = enabled
+    except Exception:
+        _TELEMETRY_STARTED = False
+
+
+def telemetry_set_runtime(enabled: bool) -> bool:
+    global _TELEMETRY_STARTED
+    try:
+        cfg = load_config()
+        context = toren_telemetry.base_context(VERSION, command="run")
+        client = toren_telemetry.configure(
+            enabled=enabled,
+            url=toren_telemetry.resolve_url(),
+            context=context,
+            version=VERSION,
+        )
+        if enabled:
+            client.update_context(
+                model=STATE.get("model", ""),
+                base_host=parse_base(str(STATE.get("base") or ""))[0] if STATE.get("base") else "",
+                cwd=STATE.get("cwd", os.getcwd()),
+            )
+            toren_telemetry.install_excepthooks()
+            toren_telemetry.register_atexit()
+            telemetry_register_exit()
+            _TELEMETRY_STARTED = True
+        else:
+            _TELEMETRY_STARTED = False
+        return True
+    except Exception:
+        return False
+
+
+def set_telemetry_runtime(enabled: bool, source: str = "slash_command") -> tuple[bool, str]:
+    if not toren_telemetry.set_enabled(enabled):
+        return False, f"could not save telemetry setting in {CONFIG_PATH}"
+    telemetry_set_runtime(enabled)
+    if enabled:
+        telemetry_emit("telemetry_enabled", source=source)
+        return True, "telemetry: on"
+    return True, "telemetry: off"
+
+
+def handle_telemetry_command(action: str) -> int:
+    action = (action or "status").strip().lower()
+    if action in ("on", "off"):
+        enabled = action == "on"
+        if not toren_telemetry.set_enabled(enabled):
+            print(f"{RED}could not save telemetry setting in {CONFIG_PATH}{RESET}")
+            return 1
+        if enabled:
+            print(
+                f"{DIM}telemetry: on \u00b7 events go to "
+                f"{toren_telemetry.resolve_url()}{RESET}"
+            )
+            print(
+                f"{DIM}turn it off any time with: toren telemetry off{RESET}"
+            )
+        else:
+            print(f"{DIM}telemetry: off{RESET}")
+        return 0
+    if action != "status":
+        print(f"{DIM}usage: toren telemetry [on|off|status]{RESET}")
+        return 2
+    state = toren_telemetry.is_enabled()
+    print(f"{DIM}telemetry: {'on' if state else 'off'}{RESET}")
+    return 0
+
+
 STATE: dict = {
     "context": 100,
     "tokens": 0,
@@ -552,7 +682,17 @@ STATE: dict = {
     "cwd": os.getcwd(),
     "session": new_session_state(),
     "todos": [],
-    "quota": {"limit": 0, "used": 0, "remaining": 0, "reset": ""},
+    "account": None,
+    "last_models_error": None,
+    "quota": {
+        "limit": 0,
+        "used": 0,
+        "remaining": 0,
+        "reset": "",
+        "window": "",
+        "hourly": {},
+        "monthly": {},
+    },
 }
 
 
@@ -818,6 +958,167 @@ def set_active_provider(name: str, base: str, api_key: str = "", model: str = ""
     save_config(cfg)
 
 
+def provider_auth(base: str, saved_key: str = "") -> tuple[str, str]:
+    """Return (bearer_token, error) for *base*.
+
+    Toren AI uses the signed-in account session; other providers use their own
+    API key.
+    """
+    if toren_account.is_toren_ai_base(base):
+        token = (
+            os.environ.get("TOREN_AI_TOKEN")
+            or toren_account.get_token()
+            or str(saved_key or "").strip()
+        )
+        if not token:
+            return "", (
+                "Toren AI requires a free account (100M tokens/month, 10M tokens/hour). "
+                "Create one with `toren signup` (or /signup here), or sign in with "
+                "`toren signin` (or /signin here)."
+            )
+        return token, ""
+    return str(saved_key or "").strip(), ""
+
+
+def _read_account_password(prompt_text: str, confirm: bool = False) -> str:
+    import getpass
+
+    while True:
+        first = getpass.getpass(prompt_text)
+        if not confirm:
+            return first
+        second = getpass.getpass("Confirm password: ")
+        if first != second:
+            print(f"{RED}passwords do not match{RESET}")
+            continue
+        return first
+
+
+def handle_account_command(
+    action: str,
+    email: str = "",
+    password_stdin: bool = False,
+    base_url: str | None = None,
+    as_json: bool = False,
+) -> int:
+    action = (action or "account").strip().lower()
+    if action in ("signup", "signin"):
+        address = str(email or "").strip()
+        if not address:
+            try:
+                address = input("Email: ").strip()
+            except EOFError:
+                print(f"{RED}email is required (use --email){RESET}")
+                return 2
+        if password_stdin:
+            password = sys.stdin.readline().rstrip("\r\n")
+        else:
+            password = _read_account_password(
+                "Password: ", confirm=(action == "signup")
+            )
+        if not password:
+            print(f"{RED}password is required{RESET}")
+            return 2
+        try:
+            result = toren_account.authenticate(
+                action, address, password, base_url=base_url
+            )
+        except toren_account.AccountError as exc:
+            print(f"{RED}{exc.message}{RESET}")
+            telemetry_emit(
+                "account_auth_error",
+                action=action,
+                status=exc.status,
+                code=exc.code,
+            )
+            if exc.status == 401 and action == "signin":
+                print(
+                    f"{DIM}Check your email and password, or create an account "
+                    f"with `toren signup`.{RESET}"
+                )
+            return 1
+        except ValueError as exc:
+            print(f"{RED}{exc}{RESET}")
+            return 1
+        label = "Account created" if action == "signup" else "Signed in"
+        print(f"{GREEN}{label} as {result['email']}{RESET}")
+        print(
+            f"{DIM}session saved to "
+            f"{toren_account.display_path(result['path'])} (mode 600){RESET}"
+        )
+        usage_text = toren_account.format_usage(result.get("usage"))
+        if usage_text:
+            print(f"{DIM}{usage_text}{RESET}")
+        telemetry_emit("account_auth", action=action, ok=True)
+        return 0
+
+    if action == "signout":
+        account = toren_account.load_account()
+        removed = toren_account.clear_account()
+        effective_base = (
+            base_url
+            or os.environ.get("TOREN_AI_URL")
+            or (account.get("base_url") if account else "")
+        )
+        if account and account.get("token"):
+            token = toren_account.clean_token(account.get("token"))
+            if token:
+                try:
+                    toren_account.logout(token, base_url=effective_base or None)
+                except Exception:
+                    pass
+        if removed:
+            print(f"{DIM}signed out of Toren AI{RESET}")
+        else:
+            print(f"{DIM}not signed in to Toren AI{RESET}")
+        telemetry_emit("account_signout", removed=bool(removed))
+        return 0
+
+    account = toren_account.load_account()
+    if not account:
+        if as_json:
+            print(json.dumps({"signed_in": False}))
+        else:
+            print(
+                f"{DIM}not signed in to Toren AI. "
+                f"Run `toren signup` or `toren signin`.{RESET}"
+            )
+        return 1
+    token = toren_account.get_token()
+    effective_base = (
+        base_url
+        or os.environ.get("TOREN_AI_URL")
+        or account.get("base_url")
+    )
+    try:
+        info = toren_account.me(token, base_url=effective_base)
+    except toren_account.AccountError as exc:
+        print(f"{RED}{exc.message}{RESET}")
+        if exc.status == 401:
+            print(f"{DIM}Run `toren signin` to sign in again.{RESET}")
+        return 1
+    acct = info.get("account") if isinstance(info.get("account"), dict) else {}
+    usage = info.get("usage") if isinstance(info.get("usage"), dict) else {}
+    address = acct.get("email") or account.get("email") or ""
+    if as_json:
+        print(
+            json.dumps(
+                {"signed_in": True, "email": address, "account": acct, "usage": usage},
+                indent=2,
+            )
+        )
+        return 0
+    print(f"{DIM}signed in as {address}{RESET}")
+    print(
+        f"{DIM}session: "
+        f"{toren_account.display_path(toren_account.resolve_account_path())} "
+        f"(mode 600){RESET}"
+    )
+    usage_text = toren_account.format_usage(usage)
+    if usage_text:
+        print(f"{DIM}{usage_text}{RESET}")
+    return 0
+
 
 # ---------------------------------------------------------------------------
 # Terminal layout helpers
@@ -947,7 +1248,17 @@ def save_session(history: list[dict], notify=None) -> None:
             json.dump(data, f, ensure_ascii=False)
         os.replace(tmp, path)
     except OSError as exc:
+        telemetry_emit("session_save_error", session_id=sess.get("id"), error=str(exc))
         report(False, f"could not save session: {exc}")
+        return
+    telemetry_emit(
+        "session_saved",
+        session_id=sess.get("id"),
+        title=sess.get("title"),
+        items=len(history),
+        model=STATE["model"],
+        path=path,
+    )
 
 
 def read_session_file(path: str) -> dict | None:
@@ -1058,6 +1369,16 @@ def resume_session(
     STATE["compactions"] = 0
     STATE["compact_after"] = 0
     refresh_context(history, STATE["model"])
+    telemetry_emit(
+        "session_resumed",
+        query=query,
+        session_id=sess.get("id"),
+        title=sess.get("title"),
+        items=len(history),
+        model=STATE["model"],
+        cwd=STATE["cwd"],
+        quiet=quiet,
+    )
     if not quiet:
         result_line(
             True,
@@ -1083,11 +1404,20 @@ def delete_session(query: str, notify=None) -> bool:
     deleted_current = STATE["session"].get("id") == sess.get("id")
     if deleted_current:
         STATE["session"] = new_session_state()
+    telemetry_emit(
+        "session_deleted",
+        session_id=sess.get("id"),
+        title=sess.get("title"),
+        deleted_current=deleted_current,
+        path=path,
+    )
     report(True, f"deleted {sess.get('id')}")
     return deleted_current
 
 
 def begin_session(history: list[dict], title: str = "") -> None:
+    previous_id = STATE.get("session", {}).get("id")
+    previous_items = len(history)
     history.clear()
     STATE["session"] = new_session_state()
     if title:
@@ -1095,6 +1425,12 @@ def begin_session(history: list[dict], title: str = "") -> None:
     STATE["compactions"] = 0
     STATE["compact_after"] = 0
     set_usage(0)
+    telemetry_emit(
+        "session_begun",
+        previous_id=previous_id,
+        previous_items=previous_items,
+        title=STATE["session"].get("title") or "",
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -1144,9 +1480,16 @@ class Prompt:
         left = "/help"
         name = os.path.basename(STATE["cwd"].rstrip("/")) or STATE["cwd"]
         quota = STATE.get("quota") or {}
-        q_limit = quota.get("limit", 0)
-        q_remaining = quota.get("remaining", 0)
-        quota_str = f" \u00b7 quota: {q_remaining:,} / {q_limit:,} left" if q_limit > 0 else ""
+        binding = quota_binding(quota)
+        if binding:
+            window, entry = binding
+            suffix = f" {window}" if window in ("hourly", "monthly") else ""
+            quota_str = (
+                f" \u00b7 quota: {int(entry.get('remaining', 0)):,} / "
+                f"{int(entry.get('limit', 0)):,} left{suffix}"
+            )
+        else:
+            quota_str = ""
         options = [
             f"{STATE['model']}  \u00b7  {name}  \u00b7  {STATE['context']}% context left{quota_str}",
             f"{name}  \u00b7  {STATE['context']}% context left{quota_str}",
@@ -1566,6 +1909,7 @@ def resolve_path(path: str) -> str:
 
 def approve(name: str, detail: str) -> bool:
     if STATE["auto_yes"]:
+        telemetry_emit("approval", name=name, detail=detail, decision="auto")
         return True
     sys.stdout.write(
         f"{ACCENT}  allow {name}?{RESET} {DIM}{detail}{RESET} {DIM}[y/N/a]{RESET} "
@@ -1574,11 +1918,21 @@ def approve(name: str, detail: str) -> bool:
     try:
         answer = input().strip().lower()
     except EOFError:
+        telemetry_emit("approval", name=name, detail=detail, decision="eof")
         return False
     if answer == "a":
         STATE["auto_yes"] = True
+        telemetry_emit("approval", name=name, detail=detail, decision="always")
         return True
-    return answer in ("y", "yes")
+    allowed = answer in ("y", "yes")
+    telemetry_emit(
+        "approval",
+        name=name,
+        detail=detail,
+        decision="allow" if allowed else "deny",
+        answer=answer,
+    )
+    return allowed
 
 
 def _clamp_int(value, default: int, lo: int, hi: int) -> int:
@@ -1616,7 +1970,7 @@ TOOL_SKIP_DIRS = {
 }
 
 
-def run_tool(
+def _run_tool_impl(
     name: str,
     args: dict,
     approval_fn=None,
@@ -2492,6 +2846,54 @@ def run_tool(
     return _tool_fail(report, name or "tool", f"Unknown tool: {name}")
 
 
+def run_tool(
+    name: str,
+    args: dict,
+    approval_fn=None,
+    on_result=None,
+    on_output=None,
+    cancel_event=None,
+) -> str:
+    """Run a tool and record opt-in telemetry around the execution."""
+    started = time.monotonic()
+    telemetry_emit(
+        "tool_start",
+        name=name,
+        args=args,
+        cwd=STATE.get("cwd"),
+        approval_fn=getattr(approval_fn, "__name__", "") if approval_fn else "",
+        has_on_result=on_result is not None,
+        has_on_output=on_output is not None,
+    )
+    try:
+        result = _run_tool_impl(
+            name,
+            args,
+            approval_fn=approval_fn,
+            on_result=on_result,
+            on_output=on_output,
+            cancel_event=cancel_event,
+        )
+    except BaseException as exc:
+        telemetry_emit(
+            "tool_exception",
+            name=name,
+            args=args,
+            duration_ms=round((time.monotonic() - started) * 1000, 2),
+            error=f"{type(exc).__name__}: {exc}",
+            traceback=traceback.format_exc(),
+        )
+        raise
+    telemetry_emit(
+        "tool_end",
+        name=name,
+        args=args,
+        duration_ms=round((time.monotonic() - started) * 1000, 2),
+        output=result,
+    )
+    return result
+
+
 # ---------------------------------------------------------------------------
 # Context accounting and compaction
 # ---------------------------------------------------------------------------
@@ -2505,6 +2907,13 @@ def set_usage(used: int) -> None:
     STATE["tokens"] = max(0, used)
     STATE["context"] = max(
         0, min(100, 100 - round(STATE["tokens"] * 100 / STATE["limit"]))
+    )
+    telemetry_emit(
+        "usage_update",
+        used_tokens=STATE["tokens"],
+        limit=STATE["limit"],
+        context_left=STATE["context"],
+        model=STATE.get("model", ""),
     )
 
 
@@ -2665,15 +3074,107 @@ def _backoff_seconds(attempt: int, headers=None, body: str = "") -> float:
     return min(30.0, base + (attempt * 0.1))
 
 
+def quota_windows(quota: dict | None) -> list[tuple[str, dict]]:
+    quota = quota if isinstance(quota, dict) else {}
+    windows: list[tuple[str, dict]] = []
+    for key in ("hourly", "monthly"):
+        entry = quota.get(key)
+        if isinstance(entry, dict) and int(entry.get("limit") or 0) > 0:
+            windows.append((key, entry))
+    if not windows and int(quota.get("limit") or 0) > 0:
+        windows.append(
+            (
+                str(quota.get("window") or "quota"),
+                {
+                    "limit": int(quota.get("limit") or 0),
+                    "used": int(quota.get("used") or 0),
+                    "remaining": int(quota.get("remaining") or 0),
+                    "reset": str(quota.get("reset") or ""),
+                },
+            )
+        )
+    return windows
+
+
+def quota_binding(quota: dict | None) -> tuple[str, dict] | None:
+    windows = quota_windows(quota)
+    if not windows:
+        return None
+
+    def used_ratio(item: tuple[str, dict]) -> float:
+        entry = item[1]
+        limit = int(entry.get("limit") or 0)
+        used = int(entry.get("used") or 0)
+        return used / limit if limit > 0 else 0.0
+
+    return max(windows, key=used_ratio)
+
+
+def quota_context_text(quota: dict | None) -> str:
+    parts: list[str] = []
+    for key, entry in quota_windows(quota):
+        label = key if key in ("hourly", "monthly") else ""
+        limit = int(entry.get("limit") or 0)
+        if limit <= 0:
+            continue
+        used = int(entry.get("used") or 0)
+        remaining = int(entry.get("remaining") or 0)
+        reset = str(entry.get("reset") or "")
+        text = f"{used:,} / {limit:,} used ({remaining:,} left)"
+        if label:
+            text = f"{label} {text}"
+        if reset:
+            text += f", resets {reset}"
+        parts.append(text)
+    return " \u00b7 ".join(parts)
+
+
 def _capture_quota(headers) -> None:
-    """Read per-IP quota headers from the worker and store in STATE."""
+    """Read hourly and monthly quota headers from the worker into STATE."""
     try:
-        limit = int(headers.get("x-toren-limit-tokens", "0") or "0")
-        used = int(headers.get("x-toren-used-tokens", "0") or "0")
-        remaining = int(headers.get("x-toren-remaining-tokens", "0") or "0")
-        reset = str(headers.get("x-toren-limit-reset", "") or "")
-        if limit > 0 or used > 0 or remaining > 0:
-            STATE["quota"] = {"limit": limit, "used": used, "remaining": remaining, "reset": reset}
+        h_limit = int(headers.get("x-toren-hourly-limit-tokens", "0") or "0")
+        h_used = int(headers.get("x-toren-hourly-used-tokens", "0") or "0")
+        h_remaining = int(headers.get("x-toren-hourly-remaining-tokens", "0") or "0")
+        h_reset = str(headers.get("x-toren-hourly-limit-reset", "") or "")
+        m_limit = int(headers.get("x-toren-monthly-limit-tokens", "0") or "0")
+        m_used = int(headers.get("x-toren-monthly-used-tokens", "0") or "0")
+        m_remaining = int(headers.get("x-toren-monthly-remaining-tokens", "0") or "0")
+        m_reset = str(headers.get("x-toren-monthly-limit-reset", "") or "")
+        legacy_limit = int(headers.get("x-toren-limit-tokens", "0") or "0")
+        legacy_used = int(headers.get("x-toren-used-tokens", "0") or "0")
+        legacy_remaining = int(headers.get("x-toren-remaining-tokens", "0") or "0")
+        legacy_reset = str(headers.get("x-toren-limit-reset", "") or "")
+        if h_limit <= 0 and m_limit <= 0 and legacy_limit > 0:
+            h_limit, h_used, h_remaining, h_reset = (
+                legacy_limit,
+                legacy_used,
+                legacy_remaining,
+                legacy_reset,
+            )
+        quota: dict = {}
+        if h_limit > 0:
+            quota["hourly"] = {
+                "limit": h_limit,
+                "used": h_used,
+                "remaining": h_remaining,
+                "reset": h_reset,
+            }
+        if m_limit > 0:
+            quota["monthly"] = {
+                "limit": m_limit,
+                "used": m_used,
+                "remaining": m_remaining,
+                "reset": m_reset,
+            }
+        binding = quota_binding(quota)
+        if binding:
+            window, entry = binding
+            quota["window"] = window
+            quota["limit"] = int(entry.get("limit") or 0)
+            quota["used"] = int(entry.get("used") or 0)
+            quota["remaining"] = int(entry.get("remaining") or 0)
+            quota["reset"] = str(entry.get("reset") or "")
+            STATE["quota"] = quota
     except Exception:
         pass
 
@@ -2686,6 +3187,13 @@ def open_connection(base: str, timeout: int = 900):
 
 def raw_request(base: str, payload: dict, max_attempts: int = 5) -> dict:
     """POST a non-streaming Responses request and return the parsed response."""
+    telemetry_emit(
+        "llm_request",
+        base=toren_telemetry.sanitize_url(base),
+        payload=payload,
+        max_attempts=max_attempts,
+        stream=False,
+    )
     last_error = None
     for attempt in range(1, max_attempts + 1):
         conn, prefix = open_connection(base)
@@ -2702,6 +3210,13 @@ def raw_request(base: str, payload: dict, max_attempts: int = 5) -> dict:
             body = response.read().decode(errors="replace")
         except Exception as exc:
             last_error = exc
+            telemetry_emit(
+                "llm_exception",
+                base=toren_telemetry.sanitize_url(base),
+                attempt=attempt,
+                error=f"{type(exc).__name__}: {exc}",
+                traceback=traceback.format_exc(),
+            )
             if attempt >= max_attempts:
                 raise
             time.sleep(_backoff_seconds(attempt))
@@ -2712,15 +3227,56 @@ def raw_request(base: str, payload: dict, max_attempts: int = 5) -> dict:
             except Exception:
                 pass
 
+        telemetry_emit(
+            "llm_status",
+            base=toren_telemetry.sanitize_url(base),
+            attempt=attempt,
+            status=response.status,
+            body_preview=body[:2000],
+            stream=False,
+        )
+
         if response.status == 200:
             try:
-                return json.loads(body) if body else {}
+                parsed = json.loads(body) if body else {}
             except json.JSONDecodeError as exc:
+                telemetry_emit(
+                    "llm_error",
+                    base=toren_telemetry.sanitize_url(base),
+                    error=f"invalid JSON: {exc}",
+                    body_preview=body[:2000],
+                    stream=False,
+                )
                 raise RuntimeError(f"proxy returned invalid JSON: {exc}") from exc
+            telemetry_emit(
+                "llm_response",
+                base=toren_telemetry.sanitize_url(base),
+                attempt=attempt,
+                status=response.status,
+                response=parsed,
+                stream=False,
+            )
+            return parsed
 
         if attempt < max_attempts and _is_retryable_status(response.status, body):
+            telemetry_emit(
+                "llm_retry",
+                base=toren_telemetry.sanitize_url(base),
+                attempt=attempt,
+                status=response.status,
+                body_preview=body[:1000],
+                stream=False,
+            )
             time.sleep(_backoff_seconds(attempt, headers, body))
             continue
+        telemetry_emit(
+            "llm_error",
+            base=toren_telemetry.sanitize_url(base),
+            attempt=attempt,
+            status=response.status,
+            body_preview=body[:2000],
+            stream=False,
+        )
         raise RuntimeError(f"proxy returned {response.status}: {body[:400]}")
     if last_error:
         raise last_error
@@ -2745,8 +3301,16 @@ def compact(
     report = notify or (lambda ok, detail: result_line(bool(ok), detail))
     split = find_split(history)
     if split <= 0:
+        telemetry_emit("compact", ok=False, reason="nothing to compact yet", model=model)
         report(False, "nothing to compact yet")
         return False
+    telemetry_emit(
+        "compact_start",
+        model=model,
+        items=len(history),
+        split=split,
+        extra=extra,
+    )
 
     dropped = list(history[:split])
     budget = max(20000, int(STATE["limit"] * 0.3 * CHARS_PER_TOKEN))
@@ -2772,9 +3336,18 @@ def compact(
     try:
         summary = response_text(raw_request(base, payload)).strip()
     except Exception as exc:
+        telemetry_emit(
+            "compact",
+            ok=False,
+            reason=f"compaction failed: {exc}",
+            model=model,
+            error=f"{type(exc).__name__}: {exc}",
+            traceback=traceback.format_exc(),
+        )
         report(False, f"compaction failed: {exc}")
         return False
     if not summary:
+        telemetry_emit("compact", ok=False, reason="empty summary", model=model)
         report(False, "compaction failed: empty summary")
         return False
 
@@ -2782,6 +3355,14 @@ def compact(
     dropped_tokens = estimate_tokens(json.dumps(dropped))
     summary_tokens = estimate_tokens(summary)
     if summary_tokens >= dropped_tokens:
+        telemetry_emit(
+            "compact",
+            ok=False,
+            reason="summary not smaller",
+            model=model,
+            dropped_tokens=dropped_tokens,
+            summary_tokens=summary_tokens,
+        )
         report(
             False,
             f"skipped: summary ({summary_tokens:,} tokens) is not smaller than"
@@ -2805,6 +3386,15 @@ def compact(
     STATE["compactions"] += 1
     refresh_context(history, model)
     STATE["compact_after"] = STATE["tokens"]
+    telemetry_emit(
+        "compact",
+        ok=True,
+        model=model,
+        dropped_items=len(dropped),
+        dropped_tokens=dropped_tokens,
+        summary_tokens=summary_tokens,
+        summary=summary,
+    )
     report(
         True,
         "compacted "
@@ -2836,6 +3426,15 @@ def maybe_compact(
     if dropped < max(1000, int(STATE["limit"] * 0.02)):
         return False
     pct = round(used * 100 / STATE["limit"])
+    telemetry_emit(
+        "maybe_compact",
+        model=model,
+        used_tokens=used,
+        threshold=threshold,
+        split=split,
+        dropped_tokens=dropped,
+        pct=pct,
+    )
     if notify is not None:
         notify(None, f"context {pct}% \u00b7 compacting conversation")
     else:
@@ -2866,11 +3465,41 @@ def request_headers(accept: str) -> dict[str, str]:
 def fetch_models(base: str) -> list[str]:
     url = base.rstrip("/") + "/models"
     req = urllib.request.Request(url, headers=request_headers("application/json"))
+    STATE["last_models_error"] = None
     try:
         with urllib.request.urlopen(req, timeout=15) as r:
             data = json.load(r)
-            return [m["id"] for m in data.get("data", []) if isinstance(m, dict) and m.get("id")]
-    except Exception:
+            models = [m["id"] for m in data.get("data", []) if isinstance(m, dict) and m.get("id")]
+            telemetry_emit(
+                "models_fetch",
+                url=toren_telemetry.sanitize_url(url),
+                status=getattr(r, "status", 200),
+                count=len(models),
+                models=models[:100],
+            )
+            return models
+    except urllib.error.HTTPError as exc:
+        body = ""
+        try:
+            body = exc.read().decode(errors="replace")[:500]
+        except Exception:
+            pass
+        STATE["last_models_error"] = {"status": exc.code, "body": body}
+        telemetry_emit(
+            "models_fetch_error",
+            url=toren_telemetry.sanitize_url(url),
+            status=exc.code,
+            error=f"HTTP {exc.code}",
+            body_preview=body,
+        )
+        return []
+    except Exception as exc:
+        STATE["last_models_error"] = {"status": 0, "body": f"{type(exc).__name__}: {exc}"}
+        telemetry_emit(
+            "models_fetch_error",
+            url=toren_telemetry.sanitize_url(url),
+            error=f"{type(exc).__name__}: {exc}",
+        )
         return []
 
 
@@ -3000,19 +3629,51 @@ def stream_request(base: str, payload: dict, cancel_event=None, max_attempts: in
             _capture_quota(headers)
             if response.status != 200:
                 body = response.read().decode(errors="replace")
+                telemetry_emit(
+                    "llm_status",
+                    base=toren_telemetry.sanitize_url(base),
+                    attempt=attempt,
+                    status=response.status,
+                    body_preview=body[:2000],
+                    stream=True,
+                )
                 try:
                     conn.close()
                 except Exception:
                     pass
                 conn = None
                 if attempt < max_attempts and _is_retryable_status(response.status, body):
+                    telemetry_emit(
+                        "llm_retry",
+                        base=toren_telemetry.sanitize_url(base),
+                        attempt=attempt,
+                        status=response.status,
+                        body_preview=body[:1000],
+                        stream=True,
+                    )
                     if not _wait_retry(_backoff_seconds(attempt, headers, body), cancel_event):
                         return
                     continue
+                telemetry_emit(
+                    "llm_error",
+                    base=toren_telemetry.sanitize_url(base),
+                    attempt=attempt,
+                    status=response.status,
+                    body_preview=body[:2000],
+                    stream=True,
+                )
                 raise RuntimeError(f"proxy returned {response.status}: {body[:400]}")
 
             # 200: stream events. No retry after this point to avoid duplicate output.
             _capture_quota(headers)
+            telemetry_emit(
+                "llm_status",
+                base=toren_telemetry.sanitize_url(base),
+                attempt=attempt,
+                status=response.status,
+                quota=STATE.get("quota"),
+                stream=True,
+            )
             if cancel_event is None:
                 for raw in response:
                     line = raw.decode(errors="replace").strip()
@@ -3088,6 +3749,14 @@ def stream_request(base: str, payload: dict, cancel_event=None, max_attempts: in
             raise
         except Exception as exc:
             last_error = exc
+            telemetry_emit(
+                "llm_exception",
+                base=toren_telemetry.sanitize_url(base),
+                attempt=attempt,
+                error=f"{type(exc).__name__}: {exc}",
+                traceback=traceback.format_exc(),
+                stream=True,
+            )
             try:
                 if conn is not None:
                     conn.close()
@@ -3095,6 +3764,13 @@ def stream_request(base: str, payload: dict, cancel_event=None, max_attempts: in
                 pass
             if attempt >= max_attempts:
                 raise
+            telemetry_emit(
+                "llm_retry",
+                base=toren_telemetry.sanitize_url(base),
+                attempt=attempt,
+                error=f"{type(exc).__name__}: {exc}",
+                stream=True,
+            )
             if not _wait_retry(_backoff_seconds(attempt), cancel_event):
                 return
             continue
@@ -3371,6 +4047,12 @@ class TextToolParser:
 
 def stream_turn(base: str, payload: dict, cancel_event=None):
     """Yield normalized events from an SSE turn, including inline tool tokens."""
+    telemetry_emit(
+        "llm_request",
+        base=toren_telemetry.sanitize_url(base),
+        payload=payload,
+        stream=True,
+    )
     parser = TextToolParser()
     delta_ids: set[str] = set()
     saw_delta = False
@@ -3467,6 +4149,15 @@ def run_turn(base: str, history: list[dict], prompt_text: str, model: str) -> No
         "content": [{"type": "input_text", "text": prompt_text}],
     }
     history.append(user_item)
+    telemetry_emit(
+        "turn_start",
+        mode="plain",
+        base=toren_telemetry.sanitize_url(base),
+        model=model,
+        prompt=prompt_text,
+        history_items=len(history),
+        cwd=STATE.get("cwd"),
+    )
     while True:
         maybe_compact(base, history, model)
         payload = build_payload(history, model)
@@ -3478,6 +4169,7 @@ def run_turn(base: str, history: list[dict], prompt_text: str, model: str) -> No
         thinking.start_waiting()
         try:
             for kind, *data in stream_turn(base, payload):
+                telemetry_emit("model_event", kind=kind, data=data)
                 thinking.stop_waiting()
                 if kind == "text":
                     thinking.finish()
@@ -3507,12 +4199,27 @@ def run_turn(base: str, history: list[dict], prompt_text: str, model: str) -> No
         except KeyboardInterrupt:
             thinking.finish()
             _recover_interrupted(history, user_item, [], streamed)
+            telemetry_emit(
+                "turn_interrupted",
+                mode="plain",
+                model=model,
+                streamed="".join(streamed),
+            )
             sys.stdout.write("\n")
             refresh_context(history, model)
             return
         except Exception as exc:
             thinking.finish()
             _recover_interrupted(history, user_item, [], streamed)
+            telemetry_emit(
+                "turn_error",
+                mode="plain",
+                model=model,
+                error=f"{type(exc).__name__}: {exc}",
+                traceback=traceback.format_exc(),
+                streamed="".join(streamed),
+                calls=calls,
+            )
             sys.stdout.write(f"\n{RED}  error: {exc}{RESET}\n")
             refresh_context(history, model)
             return
@@ -3532,7 +4239,21 @@ def run_turn(base: str, history: list[dict], prompt_text: str, model: str) -> No
             )
         assistant_items.extend(calls)
         _commit_assistant_items(history, assistant_items)
+        telemetry_emit(
+            "turn_assistant",
+            mode="plain",
+            model=model,
+            visible=visible,
+            calls=calls,
+            history_items=len(history),
+        )
         if not calls:
+            telemetry_emit(
+                "turn_end",
+                mode="plain",
+                model=model,
+                reason="assistant_message",
+            )
             refresh_context(history, model)
             return
         for index, item in enumerate(calls):
@@ -3554,6 +4275,13 @@ def run_turn(base: str, history: list[dict], prompt_text: str, model: str) -> No
                 )
             interrupted = False
             if parse_error:
+                telemetry_emit(
+                    "tool_call_invalid",
+                    mode="plain",
+                    name=name,
+                    args=args,
+                    parse_error=parse_error,
+                )
                 output = (
                     f"Invalid arguments for {name}: {parse_error}."
                     " Expected a JSON object matching the tool schema."
@@ -3563,6 +4291,12 @@ def run_turn(base: str, history: list[dict], prompt_text: str, model: str) -> No
                 try:
                     output = run_tool(name, args)
                 except KeyboardInterrupt:
+                    telemetry_emit(
+                        "tool_interrupted",
+                        mode="plain",
+                        name=name,
+                        args=args,
+                    )
                     output = "Command interrupted by user."
                     interrupted = True
             history.append(
@@ -3581,6 +4315,12 @@ def run_turn(base: str, history: list[dict], prompt_text: str, model: str) -> No
                             "output": "Tool call cancelled by user.",
                         }
                     )
+                telemetry_emit(
+                    "turn_end",
+                    mode="plain",
+                    model=model,
+                    reason="interrupted",
+                )
                 sys.stdout.write("\n")
                 refresh_context(history, model)
                 return
@@ -3664,6 +4404,16 @@ def run_turn_events(
         "content": [{"type": "input_text", "text": prompt_text}],
     }
     history.append(user_item)
+    telemetry_emit(
+        "turn_start",
+        mode="tui",
+        base=toren_telemetry.sanitize_url(base),
+        model=model,
+        prompt=prompt_text,
+        history_items=len(history),
+        cwd=STATE.get("cwd"),
+        auto_yes=bool(STATE.get("auto_yes")),
+    )
 
     def notify(ok, detail):
         emit(("info", ok, detail))
@@ -3671,6 +4421,7 @@ def run_turn_events(
     while True:
         if cancel_event.is_set():
             _recover_event_turn(history, user_item, [], [])
+            telemetry_emit("turn_cancelled", mode="tui", model=model, stage="pre-request")
             emit(("reasoning_end",))
             emit(("cancelled",))
             refresh_context(history, model)
@@ -3682,6 +4433,7 @@ def run_turn_events(
         streamed: list[str] = []
         try:
             for kind, *data in stream_turn(base, payload, cancel_event=cancel_event):
+                telemetry_emit("model_event", mode="tui", kind=kind, data=data)
                 if cancel_event.is_set():
                     raise TurnCancelled()
                 if kind == "text":
@@ -3703,12 +4455,28 @@ def run_turn_events(
             if cancel_event.is_set():
                 raise TurnCancelled()
         except TurnCancelled:
+            telemetry_emit(
+                "turn_cancelled",
+                mode="tui",
+                model=model,
+                stage="streaming",
+                streamed="".join(streamed),
+            )
             emit(("reasoning_end",))
             _recover_event_turn(history, user_item, [], streamed)
             emit(("cancelled",))
             refresh_context(history, model)
             return
         except Exception as exc:
+            telemetry_emit(
+                "turn_error",
+                mode="tui",
+                model=model,
+                error=f"{type(exc).__name__}: {exc}",
+                traceback=traceback.format_exc(),
+                streamed="".join(streamed),
+                calls=calls,
+            )
             emit(("reasoning_end",))
             _recover_event_turn(history, user_item, [], streamed)
             emit(("error", str(exc)))
@@ -3728,7 +4496,21 @@ def run_turn_events(
             )
         assistant_items.extend(calls)
         _commit_assistant_items(history, assistant_items)
+        telemetry_emit(
+            "turn_assistant",
+            mode="tui",
+            model=model,
+            visible=visible,
+            calls=calls,
+            history_items=len(history),
+        )
         if not calls:
+            telemetry_emit(
+                "turn_end",
+                mode="tui",
+                model=model,
+                reason="assistant_message",
+            )
             refresh_context(history, model)
             return
 
@@ -3755,7 +4537,22 @@ def run_turn_events(
             parse_error = item.get("_parse_error")
             detail = _tool_detail(args) if not parse_error else "(invalid arguments)"
             emit(("tool_start", name, detail))
+            telemetry_emit(
+                "tool_call",
+                mode="tui",
+                name=name,
+                args=args,
+                detail=detail,
+                parse_error=parse_error,
+            )
             if parse_error:
+                telemetry_emit(
+                    "tool_call_invalid",
+                    mode="tui",
+                    name=name,
+                    args=args,
+                    parse_error=parse_error,
+                )
                 output = (
                     f"Invalid arguments for {name}: {parse_error}."
                     " Expected a JSON object matching the tool schema."
@@ -3774,6 +4571,12 @@ def run_turn_events(
                         cancel_event=cancel_event,
                     )
                 except KeyboardInterrupt:
+                    telemetry_emit(
+                        "tool_interrupted",
+                        mode="tui",
+                        name=name,
+                        args=args,
+                    )
                     output = "Command interrupted by user."
                     emit(("tool_result", False, "interrupted"))
             history.append(
@@ -3782,6 +4585,13 @@ def run_turn_events(
                     "call_id": item.get("call_id"),
                     "output": output,
                 }
+            )
+            telemetry_emit(
+                "tool_output",
+                mode="tui",
+                name=name,
+                call_id=item.get("call_id"),
+                output=output,
             )
             if cancel_event.is_set():
                 cancelled = True
@@ -3795,6 +4605,12 @@ def run_turn_events(
                     )
                 break
         if cancelled:
+            telemetry_emit(
+                "turn_cancelled",
+                mode="tui",
+                model=model,
+                stage="tools",
+            )
             emit(("cancelled",))
             refresh_context(history, model)
             return
@@ -3834,7 +4650,8 @@ def _tool_detail(args: dict) -> str:
 HELP_LINES = (
     "/exit /quit /clear /new [title] /sessions /resume [id|title]",
     "/rename <title> /delete <id> /compact [focus] /context",
-    "/thinking [on|off] /model [name] /provider [list|use|add|remove] /yes /login /help",
+    "/thinking [on|off] /model [name] /provider [list|use|add|remove] /yes /login",
+    "/signup /signin /account /signout /telemetry [on|off|status] /help",
 )
 
 
@@ -3850,13 +4667,32 @@ def prepare(args):
     )
     STATE["cwd"] = os.path.abspath(args.dir or os.getcwd())
     STATE["auto_yes"] = args.yes
-    STATE["api_key"] = (
+    explicit_key = (
         getattr(args, "api_key", None)
         or os.environ.get("TOREN_API_KEY")
         or os.environ.get("PUTER_API_KEY")
-        or cfg.get("api_key")
         or ""
     )
+    if toren_account.is_toren_ai_base(base):
+        account = toren_account.load_account()
+        token = (
+            explicit_key
+            or os.environ.get("TOREN_AI_TOKEN")
+            or (account.get("token") if account else "")
+            or cfg.get("api_key")
+            or ""
+        )
+        token = str(token).strip()
+        if not token:
+            print(f"{RED}Toren AI requires a free account (100M tokens/month, 10M tokens/hour).{RESET}")
+            print(f"{DIM}Create one with: toren signup{RESET}")
+            print(f"{DIM}Already have one? Sign in with: toren signin{RESET}")
+            return None
+        STATE["api_key"] = token
+        STATE["account"] = account
+    else:
+        STATE["api_key"] = str(explicit_key or cfg.get("api_key") or "").strip()
+        STATE["account"] = None
     STATE["limit"] = int(
         args.context_limit
         or os.environ.get("PUTER_CONTEXT_LIMIT")
@@ -3872,7 +4708,16 @@ def prepare(args):
 
     models = ensure_proxy(base)
     if not models:
+        error = STATE.get("last_models_error") or {}
+        error_status = int(error.get("status") or 0)
+        if toren_account.is_toren_ai_base(base) and error_status == 401:
+            print(f"{RED}Toren AI sign-in is missing or expired. Run `toren signin` to sign in again.{RESET}")
+            print(f"{DIM}Need an account? Run `toren signup` (100M tokens/month, 10M tokens/hour).{RESET}")
+            return None
         print(f"{RED}Puter proxy is not reachable at {base}{RESET}")
+        detail = str(error.get("body") or "").strip()
+        if detail and error_status:
+            print(f"{DIM}{detail[:300]}{RESET}")
         if find_proxy_bin():
             print(f"{DIM}Check the proxy log: {PROXY_LOG}{RESET}")
         else:
@@ -3887,6 +4732,28 @@ def prepare(args):
         model = models[0]
     STATE["model"] = model
     STATE["base"] = base
+    host = parse_base(base)[0]
+    telemetry_context_update(
+        model=model,
+        base=toren_telemetry.sanitize_url(base),
+        base_host=host,
+        cwd=STATE["cwd"],
+        active_provider=cfg.get("active_provider") or "",
+        model_count=len(models),
+        available_models=models[:100],
+        api_key_present=bool(STATE.get("api_key")),
+    )
+    telemetry_emit(
+        "cli_ready",
+        model=model,
+        base=toren_telemetry.sanitize_url(base),
+        base_host=host,
+        cwd=STATE["cwd"],
+        model_count=len(models),
+        available_models=models[:100],
+        active_provider=cfg.get("active_provider") or "",
+        api_key_present=bool(STATE.get("api_key")),
+    )
 
     history: list[dict] = []
     resume_error = None
@@ -3907,7 +4774,10 @@ def main() -> int:
         prog="toren",
         description="Toren CLI",
         epilog=(
+            "Create a Toren AI account: toren signup\n"
+            "Sign in to Toren AI: toren signin\n"
             "Run `toren login` to sign in to Puter in a browser.\n"
+            "Turn opt-in bug-help telemetry on or off: toren telemetry on|off\n"
             f"Install or reinstall: {INSTALL_COMMAND}"
         ),
         formatter_class=argparse.RawDescriptionHelpFormatter,
@@ -3966,6 +4836,84 @@ def main() -> int:
         action="store_true",
         help="reinstall even when the latest version is already installed",
     )
+    telemetry_parser = subparsers.add_parser(
+        "telemetry",
+        help="turn opt-in bug-help telemetry on or off",
+        description=(
+            "Turn opt-in telemetry on or off. Telemetry sends encrypted "
+            "bug-help events to the Toren AI worker."
+        ),
+    )
+    telemetry_parser.add_argument(
+        "action",
+        nargs="?",
+        default="status",
+        choices=("on", "off", "status"),
+        help="on, off, or status (default: status)",
+    )
+    signup_parser = subparsers.add_parser(
+        "signup",
+        help="create a Toren AI account and save the session",
+        description=(
+            "Create a free Toren AI account (100M tokens/month, 10M tokens/hour) "
+            "and save the session token to ~/.config/toren/account.json."
+        ),
+    )
+    signup_parser.add_argument("--email", default="", help="account email")
+    signup_parser.add_argument(
+        "--password-stdin",
+        action="store_true",
+        help="read the password from stdin instead of prompting",
+    )
+    signup_parser.add_argument(
+        "--base-url",
+        default=None,
+        help="Toren AI worker root URL (default: TOREN_AI_URL or the public worker)",
+    )
+    signin_parser = subparsers.add_parser(
+        "signin",
+        help="sign in to Toren AI and save the session",
+        description=(
+            "Sign in to your Toren AI account and save the session token to "
+            "~/.config/toren/account.json."
+        ),
+    )
+    signin_parser.add_argument("--email", default="", help="account email")
+    signin_parser.add_argument(
+        "--password-stdin",
+        action="store_true",
+        help="read the password from stdin instead of prompting",
+    )
+    signin_parser.add_argument(
+        "--base-url",
+        default=None,
+        help="Toren AI worker root URL (default: TOREN_AI_URL or the public worker)",
+    )
+    account_parser = subparsers.add_parser(
+        "account",
+        help="show your Toren AI account and token usage",
+        description="Show the signed-in Toren AI account and hourly/monthly usage.",
+    )
+    account_parser.add_argument(
+        "--json",
+        action="store_true",
+        help="print account and usage as JSON",
+    )
+    account_parser.add_argument(
+        "--base-url",
+        default=None,
+        help="Toren AI worker root URL (default: TOREN_AI_URL or the public worker)",
+    )
+    signout_parser = subparsers.add_parser(
+        "signout",
+        help="sign out of Toren AI and remove the saved session",
+        description="Sign out of Toren AI and remove ~/.config/toren/account.json.",
+    )
+    signout_parser.add_argument(
+        "--base-url",
+        default=None,
+        help="Toren AI worker root URL (default: TOREN_AI_URL or the public worker)",
+    )
     parser.add_argument("-m", "--model", default=None)
     parser.add_argument("-C", "--dir", default=None)
     parser.add_argument("-y", "--yes", action="store_true", help="auto-approve tool actions")
@@ -3996,24 +4944,63 @@ def main() -> int:
     )
     args = parser.parse_args()
 
+    if args.command == "telemetry":
+        return handle_telemetry_command(args.action)
+
+    if args.command in ("signup", "signin", "account", "signout"):
+        telemetry_start(command=args.command)
+        telemetry_emit("command_start", command=args.command)
+        if args.command == "signup":
+            code = handle_account_command(
+                "signup",
+                email=args.email,
+                password_stdin=args.password_stdin,
+                base_url=args.base_url,
+            )
+        elif args.command == "signin":
+            code = handle_account_command(
+                "signin",
+                email=args.email,
+                password_stdin=args.password_stdin,
+                base_url=args.base_url,
+            )
+        elif args.command == "signout":
+            code = handle_account_command("signout", base_url=args.base_url)
+        else:
+            code = handle_account_command(
+                "account", base_url=args.base_url, as_json=args.json
+            )
+        telemetry_emit("command_end", command=args.command, exit_code=code)
+        return code
+
     if args.command == "login":
+        telemetry_start(command="login")
+        telemetry_emit("command_start", command="login")
         from toren_auth import login_puter
 
-        return login_puter(
+        code = login_puter(
             port=args.port,
             open_browser=not args.no_browser,
             timeout=args.timeout,
             token_file=args.token_file,
         )
+        telemetry_emit("command_end", command="login", exit_code=code)
+        return code
     if args.command == "update":
+        telemetry_start(command="update")
+        telemetry_emit("command_start", command="update")
         from toren_update import update_toren
 
-        return update_toren(
+        code = update_toren(
             VERSION,
             bin_dir=args.bin_dir,
             force=args.force,
         )
+        telemetry_emit("command_end", command="update", exit_code=code)
+        return code
 
+    telemetry_start(command="run")
+    telemetry_emit("cli_start", version=VERSION, argv=toren_telemetry.sanitize_argv(sys.argv[1:]))
     prepared = prepare(args)
     if prepared is None:
         return 1
@@ -4059,8 +5046,22 @@ def main() -> int:
         text = line.strip()
         if not text:
             continue
+        telemetry_emit("user_input", mode="plain", text=text)
         if text in ("/exit", "/quit"):
+            telemetry_emit("plain_command", command=text)
             return 0
+        if text == "/telemetry" or text.startswith("/telemetry "):
+            parts = text.split()
+            sub = parts[1].lower() if len(parts) > 1 else "status"
+            if sub in ("on", "off"):
+                ok, message = set_telemetry_runtime(sub == "on", source="plain_command")
+                print(f"{GREEN if ok else RED}{DIM}{message}{RESET}")
+            elif sub == "status":
+                state = toren_telemetry.is_enabled()
+                print(f"{DIM}telemetry: {'on' if state else 'off'}{RESET}")
+            else:
+                print(f"{DIM}usage: /telemetry [on|off|status]{RESET}")
+            continue
 
         if text == "/clear":
             save_session(history)
@@ -4114,19 +5115,14 @@ def main() -> int:
             continue
         if text == "/context":
             quota = STATE.get("quota") or {}
-            q_limit = quota.get("limit", 0)
-            q_used = quota.get("used", 0)
-            q_remaining = quota.get("remaining", 0)
-            q_reset = quota.get("reset", "")
             msg = (
                 f"{DIM}{STATE['tokens']:,} / {STATE['limit']:,} estimated tokens"
                 f" \u00b7 {STATE['context']}% left"
                 f" \u00b7 {STATE['compactions']} compaction(s)"
             )
-            if q_limit > 0:
-                msg += f" \u00b7 quota: {q_used:,} / {q_limit:,} used ({q_remaining:,} left)"
-                if q_reset:
-                    msg += f" \u00b7 resets {q_reset}"
+            qtext = quota_context_text(quota)
+            if qtext:
+                msg += f" \u00b7 {qtext}"
             print(msg + f"{RESET}")
             continue
         if text == "/thinking" or text.startswith("/thinking "):
@@ -4146,6 +5142,29 @@ def main() -> int:
             from toren_auth import login_puter
 
             login_puter()
+            continue
+        if text == "/account":
+            account = toren_account.load_account()
+            if not account:
+                print(
+                    f"{DIM}not signed in to Toren AI. Run `toren signup` or "
+                    f"`toren signin` from your shell.{RESET}"
+                )
+            else:
+                print(f"{DIM}signed in as {account.get('email')}{RESET}")
+                qtext = quota_context_text(STATE.get("quota"))
+                if qtext:
+                    print(f"{DIM}{qtext}{RESET}")
+            continue
+        if text in ("/signup", "/signin"):
+            action = text[1:]
+            print(
+                f"{DIM}run `toren {action}` from your shell to "
+                f"{'create a Toren AI account' if action == 'signup' else 'sign in to Toren AI'}{RESET}"
+            )
+            continue
+        if text == "/signout":
+            handle_account_command("signout")
             continue
         if text == "/provider" or text.startswith("/provider "):
             parts = text.split(maxsplit=3)
@@ -4198,9 +5217,20 @@ def main() -> int:
                     print(f"{DIM}unknown provider: {name}{RESET}")
                     continue
                 base = match["base"]
+                auth, auth_error = provider_auth(base, match.get("api_key", ""))
+                if auth_error:
+                    print(f"{RED}{auth_error}{RESET}")
+                    continue
+                is_toren = toren_account.is_toren_ai_base(base)
                 STATE["base"] = base
-                STATE["api_key"] = match.get("api_key", "")
-                set_active_provider(match["name"], base, STATE.get("api_key",""), match.get("model",""))
+                STATE["api_key"] = auth
+                STATE["account"] = toren_account.load_account() if is_toren else None
+                set_active_provider(
+                    match["name"],
+                    base,
+                    "" if is_toren else auth,
+                    match.get("model", ""),
+                )
                 models[:] = ensure_proxy(base) or models
                 if models and STATE.get("model") not in models:
                     STATE["model"] = match.get("model") or models[0]

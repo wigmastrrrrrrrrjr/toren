@@ -518,7 +518,12 @@ COMMANDS: list[tuple[str, str, str]] = [
     ("/thinking", "[on|off]", "toggle thinking details"),
     ("/clear", "", "clear transcript and start fresh"),
     ("/yes", "", "auto-approve tools for this session"),
+    ("/signup", "", "create a Toren AI account"),
+    ("/signin", "", "sign in to Toren AI"),
+    ("/account", "", "show Toren AI account and usage"),
+    ("/signout", "", "sign out of Toren AI"),
     ("/login", "", "sign in to Puter in your browser"),
+    ("/telemetry", "[on|off|status]", "toggle opt-in bug-help telemetry"),
     ("/exit", "", "quit toren"),
 ]
 
@@ -586,6 +591,15 @@ class TuiApp(Application):
         if resume_error:
             self.entries.append(InfoEntry(resume_error, "warn"))
             self.version += 1
+        self._telemetry(
+            "tui_start",
+            base=self._safe_base(base),
+            model=self.state.get("model", ""),
+            models=self.models[:100],
+            history_items=len(self.history),
+            resume_error=resume_error,
+            cwd=self.state.get("cwd", ""),
+        )
 
     # ------------------------------------------------------------------
     # helpers
@@ -593,6 +607,56 @@ class TuiApp(Application):
     @property
     def state(self) -> dict:
         return self.core.STATE
+
+    def _safe_base(self, base: str) -> str:
+        try:
+            return self.core.toren_telemetry.sanitize_url(base)
+        except Exception:
+            return ""
+
+    def _telemetry(self, event: str, **data) -> None:
+        try:
+            self.core.telemetry_emit(event, **data)
+        except Exception:
+            pass
+
+    def _telemetry_event(self, event) -> None:
+        if isinstance(event, KeyEvent):
+            payload = {
+                "kind": "key",
+                "name": event.name,
+                "ctrl": bool(event.ctrl),
+                "alt": bool(event.alt),
+                "shift": bool(event.shift),
+            }
+            secret_prompt = bool(
+                self.overlay and self.overlay.get("kind") == "prompt"
+            )
+            if event.text and not secret_prompt:
+                payload["text"] = event.text
+            elif event.text:
+                payload["text"] = "<redacted>"
+                payload["secret_prompt"] = True
+            self._telemetry("tui_event", **payload)
+        elif isinstance(event, MouseEvent):
+            self._telemetry(
+                "tui_event",
+                kind="mouse",
+                mouse_kind=event.kind,
+                x=event.x,
+                y=event.y,
+                button=event.button,
+            )
+        elif isinstance(event, PasteEvent):
+            secret_prompt = bool(
+                self.overlay and self.overlay.get("kind") == "prompt"
+            )
+            self._telemetry(
+                "tui_event",
+                kind="paste",
+                text="<redacted>" if secret_prompt else event.text,
+                secret_prompt=secret_prompt,
+            )
 
     def _display_cwd(self) -> str:
         cwd = str(self.state.get("cwd") or os.getcwd())
@@ -1216,20 +1280,28 @@ class TuiApp(Application):
             label = f" {ctx_left}% left" if avail >= 48 else f" {ctx_left}%"
             right.append((label, MUTED if ctx_left > 20 else WARN))
         quota = state.get("quota") or {}
-        q_limit = quota.get("limit", 0)
-        q_remaining = quota.get("remaining", 0)
-        if q_limit > 0 and avail >= 66:
-            q_used = quota.get("used", 0)
+        binding = self.core.quota_binding(quota)
+        if binding and avail >= 66:
+            window, q_entry = binding
+            q_limit = int(q_entry.get("limit") or 0)
+            q_remaining = int(q_entry.get("remaining") or 0)
+            q_used = int(q_entry.get("used") or 0)
             q_pct = max(0, min(100, int(round(q_used * 100 / q_limit)))) if q_limit else 0
             q_bar_w = 6
             q_filled = int(round(q_pct * q_bar_w / 100))
             q_style = ACCENT_PLAIN if q_pct < 75 else (WARN if q_pct < 92 else ERROR)
             right.append(("   ", TEXT))
-            right.append(("█" * q_filled, q_style))
-            right.append(("░" * (q_bar_w - q_filled), BAR_EMPTY))
-            right.append((f" {q_remaining:,} left", MUTED if q_remaining > q_limit * 0.25 else WARN))
-        elif q_limit > 0:
-            right.append((f"Q:{q_remaining:,}/{q_limit:,}", MUTED if q_remaining > q_limit * 0.25 else WARN))
+            right.append(("\u2588" * q_filled, q_style))
+            right.append(("\u2591" * (q_bar_w - q_filled), BAR_EMPTY))
+            suffix = "hr" if window == "hourly" else ("mo" if window == "monthly" else "")
+            label = f" {q_remaining:,} {suffix} left".replace("  ", " ")
+            right.append((label, MUTED if q_remaining > q_limit * 0.25 else WARN))
+        elif binding:
+            window, q_entry = binding
+            q_limit = int(q_entry.get("limit") or 0)
+            q_remaining = int(q_entry.get("remaining") or 0)
+            suffix = "h" if window == "hourly" else ("m" if window == "monthly" else "")
+            right.append((f"Q:{q_remaining:,}/{q_limit:,}{suffix}", MUTED if q_remaining > q_limit * 0.25 else WARN))
         rw = sum(text_width(t) for t, _ in right)
         budget = max(0, avail - rw - 2)
 
@@ -1501,7 +1573,10 @@ class TuiApp(Application):
         for line in label_lines[:4]:
             screen.put(x + 2, row, truncate_cells(line, inner), MUTED, inner)
             row += 1
-        shown = truncate_left(value, max(1, inner - 2))
+        if ov.get("mask"):
+            shown = "*" * min(len(value), max(1, inner - 3))
+        else:
+            shown = truncate_left(value, max(1, inner - 2))
         screen.put_spans(x + 2, row, [(shown, TEXT), ("\u258c", ACCENT)], inner)
         screen.hline(x + 2, row + 1, inner, RULE)
         screen.put(x + 2, row + 2, truncate_cells(hint, inner), FAINT, inner)
@@ -1913,6 +1988,7 @@ class TuiApp(Application):
     # input events
     # ------------------------------------------------------------------
     def on_event(self, event) -> None:
+        self._telemetry_event(event)
         if isinstance(event, KeyEvent):
             if self.overlay is not None:
                 self._handle_overlay_key(event)
@@ -2368,6 +2444,13 @@ class TuiApp(Application):
         req = ov["req"]
         if choice == "always":
             self.state["auto_yes"] = True
+        self._telemetry(
+            "approval_decision",
+            name=req.name,
+            detail=req.detail,
+            choice=choice,
+            selected=ov.get("selected", 0),
+        )
         req.result = choice
         req.event.set()
         self.overlay = None
@@ -2521,23 +2604,41 @@ class TuiApp(Application):
 
     def _provider_is_open(self, name: str, base: str) -> bool:
         lower_name = (name or "").strip().lower()
-        lower_base = (base or "").strip().lower()
-        if "toren-ai.csomeone301.workers.dev" in lower_base:
+        if self.core.toren_account.is_toren_ai_base(base):
             return True
         if lower_name == "toren ai":
             return True
         return False
 
     def _finish_provider_select(self, item: dict, name: str, base: str, api_key: str = "") -> None:
-        api_key = str(api_key or "").strip()
+        is_toren = self.core.toren_account.is_toren_ai_base(base)
+        if is_toren:
+            auth, auth_error = self.core.provider_auth(base)
+            if auth_error:
+                self.overlay = None
+                self._add_info(auth_error, "warn")
+                return
+            api_key = auth
+            self.state["account"] = self.core.toren_account.load_account()
+        else:
+            api_key = str(api_key or "").strip()
+            self.state["account"] = None
+        self._telemetry(
+            "provider_select",
+            name=name,
+            base=self._safe_base(base),
+            has_api_key=bool(api_key),
+            model=item.get("model"),
+        )
         self.state["api_key"] = api_key
         self.core_base = base
         self.state["base"] = base
-        provider_record = {"name": name, "base": base, "api_key": api_key}
+        stored_key = "" if is_toren else api_key
+        provider_record = {"name": name, "base": base, "api_key": stored_key}
         if item.get("model"):
             provider_record["model"] = item.get("model")
         self.core.upsert_provider(provider_record)
-        self.core.set_active_provider(name, base, api_key, str(item.get("model") or ""))
+        self.core.set_active_provider(name, base, stored_key, str(item.get("model") or ""))
         models = self.core.ensure_proxy(base) or self.models
         self.models[:] = models
         if self.models and self.state.get("model") not in self.models:
@@ -2545,7 +2646,9 @@ class TuiApp(Application):
         if self.history:
             self.core.save_session(self.history, notify=self._session_notify)
         msg = f"provider · {name} ({base})"
-        if api_key:
+        if is_toren:
+            msg += " · account session"
+        elif api_key:
             msg += " · API key saved"
         self._add_info(msg, "ok")
 
@@ -2556,6 +2659,8 @@ class TuiApp(Application):
             name = items[selected]
             self.overlay = None
             self.state["model"] = name
+            self.core.telemetry_context_update(model=name)
+            self._telemetry("model_select", model=name)
             if self.history:
                 self.core.save_session(self.history, notify=self._session_notify)
             self._add_info(f"model \u00b7 {name}", "ok")
@@ -2612,6 +2717,7 @@ class TuiApp(Application):
         self._dispatch(text)
 
     def _dispatch(self, text: str) -> None:
+        self._telemetry("user_input", mode="tui", text=text)
         if text.startswith("//"):
             self._start_turn(text[1:])
             return
@@ -2624,6 +2730,7 @@ class TuiApp(Application):
         cmd, _, arg = text.partition(" ")
         cmd = cmd.strip().lower()
         arg = arg.strip()
+        self._telemetry("command", mode="tui", command=cmd, arg=arg)
         blocked = {
             "/clear",
             "/new",
@@ -2656,6 +2763,59 @@ class TuiApp(Application):
                 self._add_info("usage: /login", "warn")
                 return
             self._start_login()
+            return
+        if cmd == "/telemetry":
+            sub = arg.lower() if arg else "status"
+            if sub in ("on", "off"):
+                ok, message = self.core.set_telemetry_runtime(
+                    sub == "on", source="tui_command"
+                )
+                self._add_info(message, "ok" if ok else "error")
+            elif sub == "status":
+                state = self.core.toren_telemetry.is_enabled()
+                self._add_info(
+                    f"telemetry: {'on' if state else 'off'}",
+                    "info",
+                )
+            else:
+                self._add_info("usage: /telemetry [on|off|status]", "warn")
+            return
+        if cmd == "/account":
+            account = self.core.toren_account.load_account()
+            if not account:
+                self._add_info(
+                    "not signed in to Toren AI. Use /signup to create an account or /signin to sign in.",
+                    "warn",
+                )
+                return
+            text = f"signed in to Toren AI as {account.get('email')}"
+            qtext = self.core.quota_context_text(self.state.get("quota"))
+            if qtext:
+                text += f" · {qtext}"
+            self._add_info(text, "info")
+            return
+        if cmd in ("/signup", "/signin"):
+            if self.running:
+                self._add_info(
+                    "cancel the current task before changing account",
+                    "warn",
+                    bottom=False,
+                )
+                return
+            if arg:
+                self._add_info(f"usage: {cmd}", "warn")
+                return
+            self._start_account_prompt(cmd[1:])
+            return
+        if cmd == "/signout":
+            if self.running:
+                self._add_info(
+                    "cancel the current task before changing account",
+                    "warn",
+                    bottom=False,
+                )
+                return
+            self._signout_account()
             return
         if cmd == "/help":
             self.overlay = {"kind": "help", "scroll": 0}
@@ -2738,19 +2898,14 @@ class TuiApp(Application):
         if cmd == "/context":
             state = self.state
             quota = state.get("quota") or {}
-            q_limit = quota.get("limit", 0)
-            q_used = quota.get("used", 0)
-            q_remaining = quota.get("remaining", 0)
-            q_reset = quota.get("reset", "")
             msg = (
                 f"{int(state.get('tokens', 0)):,} / {int(state.get('limit', 0)):,}"
                 f" estimated tokens \u00b7 {state.get('context', 100)}% left"
                 f" \u00b7 {state.get('compactions', 0)} compaction(s)"
             )
-            if q_limit > 0:
-                msg += f" \u00b7 quota: {q_used:,} / {q_limit:,} used ({q_remaining:,} left)"
-                if q_reset:
-                    msg += f" \u00b7 resets {q_reset}"
+            qtext = self.core.quota_context_text(quota)
+            if qtext:
+                msg += f" \u00b7 {qtext}"
             self._add_info(msg, "info")
             return
         if cmd == "/thinking":
@@ -2976,7 +3131,13 @@ class TuiApp(Application):
                 )
             except Exception as exc:
                 import traceback as _traceback
-                tb = _traceback.format_exc(limit=6).strip()
+                tb = _traceback.format_exc(limit=20).strip()
+                self._telemetry(
+                    "turn_worker_exception",
+                    model=model,
+                    error=f"{type(exc).__name__}: {exc}",
+                    traceback=tb,
+                )
                 emit(("error", f"{type(exc).__name__}: {exc}\\n{tb}"))
             finally:
                 emit(("task_done",))
@@ -2984,6 +3145,118 @@ class TuiApp(Application):
         self._worker = threading.Thread(target=worker, daemon=True)
         self._worker.start()
         self.invalidate()
+
+    def _start_account_prompt(self, mode: str) -> None:
+        title = "Toren AI sign up" if mode == "signup" else "Toren AI sign in"
+        self.overlay = {
+            "kind": "prompt",
+            "title": title,
+            "label": "Enter your email address.",
+            "hint": "enter next · esc cancel",
+            "value": "",
+            "on_submit": lambda value: self._prompt_account_password(mode, value),
+        }
+        self.invalidate()
+
+    def _prompt_account_password(self, mode: str, email: str) -> None:
+        address = str(email or "").strip()
+        if "@" not in address or "." not in address.rsplit("@", 1)[-1]:
+            self._add_info("enter a valid email address", "warn")
+            self._start_account_prompt(mode)
+            return
+        label = f"Enter the password for {address}."
+        if mode == "signup":
+            label += " Minimum 8 characters."
+        self.overlay = {
+            "kind": "prompt",
+            "title": "Toren AI password",
+            "label": label,
+            "hint": "enter submit · esc cancel",
+            "value": "",
+            "mask": True,
+            "on_submit": lambda value: self._start_account_auth(mode, address, value),
+        }
+        self.invalidate()
+
+    def _start_account_auth(self, mode: str, email: str, password: str) -> None:
+        password = str(password or "")
+        if mode == "signup" and len(password) < 8:
+            self._add_info("password must be at least 8 characters", "warn")
+            self._prompt_account_password(mode, email)
+            return
+        if not password:
+            self._add_info("password is required", "warn")
+            self._prompt_account_password(mode, email)
+            return
+        self.running = True
+        self.status = (
+            "creating Toren AI account"
+            if mode == "signup"
+            else "signing in to Toren AI"
+        )
+        self._active_thinking = None
+        self._active_assistant = None
+        self._last_tool = None
+        cancel = threading.Event()
+        self.cancel_event = cancel
+        emit = self._emit_factory()
+
+        def worker() -> None:
+            try:
+                result = self.core.toren_account.authenticate(mode, email, password)
+                emit(
+                    (
+                        "account_event",
+                        "success",
+                        {
+                            "mode": mode,
+                            "email": result.get("email"),
+                            "path": result.get("path"),
+                            "usage": result.get("usage"),
+                        },
+                    )
+                )
+            except Exception as exc:
+                message = getattr(exc, "message", None) or f"{type(exc).__name__}: {exc}"
+                self._telemetry(
+                    "account_worker_exception",
+                    action=mode,
+                    status=getattr(exc, "status", 0),
+                    code=getattr(exc, "code", ""),
+                    error=message,
+                )
+                emit(("account_event", "error", {"mode": mode, "message": message}))
+            finally:
+                emit(("task_done",))
+
+        self._worker = threading.Thread(target=worker, daemon=True)
+        self._worker.start()
+        self.invalidate()
+
+    def _signout_account(self) -> None:
+        account = self.core.toren_account.load_account()
+        if not account:
+            self._add_info("not signed in to Toren AI", "warn")
+            return
+        token = self.core.toren_account.clean_token(account.get("token")) or ""
+        base_url = str(account.get("base_url") or "")
+        removed = self.core.toren_account.clear_account()
+        if self.core.toren_account.is_toren_ai_base(str(self.state.get("base") or "")):
+            self.state["api_key"] = ""
+        self.state["account"] = None
+        if token:
+            def logout() -> None:
+                try:
+                    self.core.toren_account.logout(token, base_url=base_url or None)
+                except Exception:
+                    pass
+
+            threading.Thread(target=logout, daemon=True).start()
+        self._telemetry("account_signout", removed=bool(removed))
+        if removed:
+            self._add_info("signed out of Toren AI", "ok")
+        else:
+            self._add_info("not signed in to Toren AI", "warn")
 
     def _start_login(self) -> None:
         from toren_auth import login_puter
@@ -3004,6 +3277,11 @@ class TuiApp(Application):
             try:
                 login_puter(notify=notify, cancel_event=cancel)
             except Exception as exc:
+                self._telemetry(
+                    "login_worker_exception",
+                    error=f"{type(exc).__name__}: {exc}",
+                    traceback=__import__("traceback").format_exc(),
+                )
                 notify("error", {"message": f"{type(exc).__name__}: {exc}"})
             finally:
                 emit(("task_done",))
@@ -3033,6 +3311,13 @@ class TuiApp(Application):
 
                 self.core.compact(base, self.history, model, extra, notify=notify)
             except Exception as exc:
+                self._telemetry(
+                    "compact_worker_exception",
+                    model=model,
+                    extra=extra,
+                    error=f"{type(exc).__name__}: {exc}",
+                    traceback=__import__("traceback").format_exc(),
+                )
                 emit(("error", f"compaction failed: {exc}"))
             finally:
                 emit(("task_done",))
@@ -3043,9 +3328,22 @@ class TuiApp(Application):
 
     def _approval_from_worker(self, name: str, detail: str, cancel) -> bool:
         if self.state.get("auto_yes"):
+            self._telemetry(
+                "approval_requested",
+                name=name,
+                detail=detail,
+                decision="auto",
+            )
             return True
         if cancel.is_set():
+            self._telemetry(
+                "approval_requested",
+                name=name,
+                detail=detail,
+                decision="cancelled",
+            )
             return False
+        self._telemetry("approval_requested", name=name, detail=detail)
         req = ApprovalRequest(name, detail)
         self.queue.put(("approval", req))
         self.wake()
@@ -3088,6 +3386,12 @@ class TuiApp(Application):
             try:
                 self._handle_worker_event(item)
             except Exception as exc:
+                self._telemetry(
+                    "tui_internal_error",
+                    worker_item=item,
+                    error=f"{type(exc).__name__}: {exc}",
+                    traceback=__import__("traceback").format_exc(),
+                )
                 self._add_info(
                     f"internal error \u00b7 {exc}", "error", bottom=False
                 )
@@ -3111,6 +3415,11 @@ class TuiApp(Application):
 
     def _handle_worker_event(self, item) -> None:
         kind = item[0]
+        safe_item = [
+            part if isinstance(part, (str, int, float, bool, type(None), list, tuple, dict)) else repr(part)
+            for part in item
+        ]
+        self._telemetry("tui_worker_event", item=safe_item)
         if kind == "info":
             ok, detail = item[1], str(item[2])
             if ok is None:
@@ -3253,6 +3562,34 @@ class TuiApp(Application):
                 self._add_info(f"Puter login failed · {message}", "error")
                 self.status = ""
             return
+        if kind == "account_event":
+            status = str(item[1])
+            data = item[2] if isinstance(item[2], dict) else {}
+            mode = str(data.get("mode") or "signin")
+            if status == "success":
+                account = self.core.toren_account.load_account()
+                if self.core.toren_account.is_toren_ai_base(
+                    str(self.state.get("base") or "")
+                ):
+                    self.state["api_key"] = self.core.toren_account.get_token()
+                self.state["account"] = account
+                address = str(data.get("email") or "")
+                path = str(data.get("path") or "")
+                text = f"signed in to Toren AI as {address}"
+                if path:
+                    text += f" · session saved to {path} (mode 600)"
+                usage = self.core.toren_account.format_usage(data.get("usage"))
+                if usage:
+                    text += f" · {usage}"
+                self._add_info(text, "ok")
+                self._telemetry("account_auth", action=mode, ok=True)
+                self.status = ""
+            else:
+                message = str(data.get("message") or "unknown error")
+                label = "sign up" if mode == "signup" else "sign in"
+                self._add_info(f"Toren AI {label} failed · {message}", "error")
+                self.status = ""
+            return
         if kind == "task_done":
             self._handle_task_done()
             return
@@ -3303,6 +3640,11 @@ class TuiApp(Application):
         self.invalidate()
 
     def _shutdown(self) -> None:
+        self._telemetry(
+            "tui_shutdown",
+            history_items=len(self.history),
+            queued=bool(self.queued),
+        )
         if self.overlay and self.overlay.get("kind") == "approval":
             req = self.overlay["req"]
             req.result = "deny"

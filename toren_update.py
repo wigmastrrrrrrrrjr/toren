@@ -31,8 +31,10 @@ MAX_EXTRACT_BYTES = 64 * 1024 * 1024
 REQUIRED_FILES = (
     "toren",
     "toren_app.py",
+    "toren_account.py",
     "toren_auth.py",
     "toren_platform.py",
+    "toren_telemetry.py",
     "toren_update.py",
     "puter-proxy",
     "tessera/__init__.py",
@@ -215,8 +217,10 @@ def install_tree(root: Path, bin_dir: Path) -> None:
     files = [
         root / "toren",
         root / "toren_app.py",
+        root / "toren_account.py",
         root / "toren_auth.py",
         root / "toren_platform.py",
+        root / "toren_telemetry.py",
         root / "toren_update.py",
         root / "puter-proxy",
         root / "toren_tui" / "__init__.py",

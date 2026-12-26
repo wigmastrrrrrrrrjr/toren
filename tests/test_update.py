@@ -29,8 +29,10 @@ import toren_update  # noqa: E402
 RUNTIME_FILES = (
     "toren",
     "toren_app.py",
+    "toren_account.py",
     "toren_auth.py",
     "toren_platform.py",
+    "toren_telemetry.py",
     "toren_update.py",
     "puter-proxy",
     "toren_tui/__init__.py",

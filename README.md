@@ -8,7 +8,7 @@ The CLI is Python 3.10+ with no third-party packages. The optional local proxy i
 
 | Part | Needs |
 | --- | --- |
-| CLI and TUI | Python 3.10+, Linux, macOS, or WSL (`termios` and `select`) |
+| CLI and TUI | Python 3.10+, Linux, macOS, WSL, or Windows |
 | Local Puter proxy (optional) | Node.js 18+ |
 
 You can point Toren at any OpenAI Responses-compatible endpoint with `--proxy`.
@@ -33,7 +33,11 @@ Start Toren:
 toren
 ```
 
-By default Toren uses the Toren AI worker endpoint (`https://toren-ai.csomeone301.workers.dev/v1`), so you can get started right away.
+By default Toren uses the Toren AI worker endpoint (`https://toren-ai.csomeone301.workers.dev/v1`). Toren AI requires a free account so usage is tied to your account. Create one first:
+
+```bash
+toren signup
+```
 
 To install from a checkout instead:
 
@@ -62,6 +66,47 @@ toren update --bin-dir DIR
 ```
 
 Use `toren --version` to see the installed version.
+
+## Toren AI account
+
+Toren AI is free and requires an account. Free accounts include 100 million tokens per month and 10 million tokens per hour, tracked per account.
+
+Create an account:
+
+```bash
+toren signup
+```
+
+Sign in to an existing account:
+
+```bash
+toren signin
+```
+
+Both commands prompt for your email and password. You can pass `--email you@example.com` and `--password-stdin` for scripts. Passwords are never printed or saved. The session token is saved to `~/.config/toren/account.json` with mode `0600`; the directory is created with mode `0700`.
+
+Show your account and current usage:
+
+```bash
+toren account
+toren account --json
+```
+
+Sign out and remove the saved session:
+
+```bash
+toren signout
+```
+
+You can also use `/signup`, `/signin`, `/account`, and `/signout` inside Toren. When you use Toren AI, the CLI attaches your saved account session token automatically. Account sessions are separate from Puter login and from custom provider API keys.
+
+Useful environment variables:
+
+| Variable | Description |
+| --- | --- |
+| `TOREN_ACCOUNT_FILE` | Account session path. Default `~/.config/toren/account.json`. |
+| `TOREN_AI_URL` | Toren AI worker root URL. Default `https://toren-ai.csomeone301.workers.dev`. |
+| `TOREN_AI_TOKEN` | Toren AI session token for this process only. |
 
 ## Sign in with Puter (optional)
 
@@ -146,13 +191,13 @@ When you pick an unconfigured provider in the TUI, Toren prompts for an API key 
 
 ## Quota
 
-The Toren AI worker enforces a per-IP daily token limit (default 1 billion tokens/day). Toren reads the quota headers from every response and shows them in the TUI header bar and with `/context`:
+The Toren AI worker enforces account-based limits: 10 million tokens per UTC hour and 100 million tokens per calendar month by default. Toren reads the quota headers from every response and shows hourly and monthly usage in the TUI header bar and with `/context`:
 
 ```
-quota: 45 / 1000000000 used (999999955 left) · resets 2026-12-25T00:00:00.000Z
+hourly 45 / 10,000,000 used (9,999,955 left), resets 2026-12-26T17:00:00.000Z · monthly 45 / 100,000,000 used (99,999,955 left), resets 2027-01-01T00:00:00.000Z
 ```
 
-When you're close to the limit, the bar turns amber, then red. The limit resets at UTC midnight.
+When you're close to a limit, the bar turns amber, then red. Usage is tied to your account. The hourly limit resets at the next UTC hour and the monthly limit resets on the first day of the next UTC month.
 
 ## TUI
 
@@ -188,8 +233,25 @@ Keys:
 | `/context` | Show context usage |
 | `/thinking [on|off]` | Toggle thinking details |
 | `/yes` | Auto-approve tool actions for this session |
+| `/signup` | Create a Toren AI account |
+| `/signin` | Sign in to Toren AI |
+| `/account` | Show Toren AI account and usage |
+| `/signout` | Sign out of Toren AI |
 | `/login` | Sign in with Puter |
+| `/telemetry [on\|off\|status]` | Toggle opt-in bug-help telemetry |
 | `/exit` | Quit |
+
+## Telemetry
+
+Bug-help telemetry is opt-in and off by default. Turn it on or off from the shell or from inside Toren:
+
+```bash
+toren telemetry on
+toren telemetry status
+toren telemetry off
+```
+
+When enabled, Toren sends detailed CLI events (commands, tools, sessions, model and provider changes, errors, and TUI activity) to the worker endpoint `/telementry/bughelp`. Secret-like fields and API keys are redacted before sending, and oversized events are replaced with SHA-256 previews. The worker stores telemetry records encrypted with AES-GCM and deletes them after 30 days. Turn telemetry off at any time with `toren telemetry off`. See the [Terms of Service](https://toren-ai.csomeone301.workers.dev/tos) for details.
 
 ## Toren AI API
 
@@ -197,6 +259,18 @@ Toren includes a free OpenAI-compatible worker endpoint:
 
 - Base URL: `https://toren-ai.csomeone301.workers.dev/v1`
 - Terms of Service: `https://toren-ai.csomeone301.workers.dev/tos`
+- Models: `https://toren-ai.csomeone301.workers.dev/v1/models` (only free TokenRouter models are included)
+
+Requests to `/v1/*` require a Toren AI account session token in `Authorization: Bearer <token>`. Sign up or sign in with the CLI, or use the account API directly:
+
+| Endpoint | Description |
+| --- | --- |
+| `POST /auth/signup` | Create an account with `{"email":"you@example.com","password":"at-least-8-chars"}` |
+| `POST /auth/signin` | Sign in and get a session token |
+| `GET /auth/me` | Show the account and hourly/monthly usage |
+| `POST /auth/logout` | Revoke the current session token |
+
+The free plan includes 100 million tokens per month and 10 million tokens per hour per account. Paid models are rejected with `403 model_not_free`.
 
 By using the API you accept the Toren Terms of Service.
 
@@ -206,18 +280,25 @@ Local config is stored in `~/.config/toren/config.json` (mode `0600`). It can co
 
 - `proxy`: API base URL
 - `model`: default model
-- `api_key`: endpoint bearer token
+- `api_key`: endpoint bearer token for custom providers
 - `providers`: saved provider entries
+- `telemetry`: `true` or `false` (off by default)
+
+Toren AI account sessions are stored separately in `~/.config/toren/account.json` (mode `0600`) and are never saved into the provider config.
 
 Environment variables:
 
 | Variable | Description |
 | --- | --- |
 | `TOREN_PROXY_URL` | API/proxy base URL |
-| `TOREN_API_KEY` | API bearer token |
+| `TOREN_API_KEY` | API bearer token for custom providers |
 | `TOREN_MODEL` | Default model |
 | `TOREN_CONTEXT_LIMIT` | Context window in tokens |
 | `TOREN_PLAIN` | Set to `1` for plain mode |
+| `TOREN_ACCOUNT_FILE` | Toren AI account session path |
+| `TOREN_AI_URL` | Toren AI worker root URL |
+| `TOREN_AI_TOKEN` | Toren AI session token for this process only |
+| `TOREN_TELEMETRY_URL` | Override the telemetry endpoint |
 | `PUTER_TOKEN_FILE` | Puter token path for local proxy login |
 
 ## Development
@@ -226,7 +307,7 @@ Environment variables:
 make check
 ```
 
-This runs syntax checks and the login/update test suite.
+This runs Python syntax checks, the worker tests, and the full Python test suite. Worker-only checks can be run with `cd worker && npm run check`.
 
 ## License
 

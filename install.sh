@@ -8,7 +8,9 @@
 #   $BIN_DIR/toren
 #   $BIN_DIR/toren_app.py
 #   $BIN_DIR/toren_auth.py
+#   $BIN_DIR/toren_account.py
 #   $BIN_DIR/toren_platform.py
+#   $BIN_DIR/toren_telemetry.py
 #   $BIN_DIR/toren_update.py
 #   $BIN_DIR/puter-proxy
 #   $BIN_DIR/tessera/*.py
@@ -114,7 +116,7 @@ else
   fi
 fi
 
-for required in toren toren_app.py toren_auth.py toren_platform.py toren_update.py puter-proxy tessera/__init__.py toren_tui/__init__.py; do
+for required in toren toren_app.py toren_account.py toren_auth.py toren_platform.py toren_telemetry.py toren_update.py puter-proxy tessera/__init__.py toren_tui/__init__.py; do
   if [ ! -f "$SOURCE_DIR/$required" ]; then
     echo "install.sh: missing $required in $SOURCE_DIR" >&2
     exit 1
@@ -126,7 +128,9 @@ install -m 755 "$SOURCE_DIR/toren" "$BIN_DIR/toren"
 install -m 755 "$SOURCE_DIR/puter-proxy" "$BIN_DIR/puter-proxy"
 install -m 644 "$SOURCE_DIR/toren_app.py" "$BIN_DIR/toren_app.py"
 install -m 644 "$SOURCE_DIR/toren_auth.py" "$BIN_DIR/toren_auth.py"
+install -m 644 "$SOURCE_DIR/toren_account.py" "$BIN_DIR/toren_account.py"
 install -m 644 "$SOURCE_DIR/toren_platform.py" "$BIN_DIR/toren_platform.py"
+install -m 644 "$SOURCE_DIR/toren_telemetry.py" "$BIN_DIR/toren_telemetry.py"
 install -m 644 "$SOURCE_DIR/toren_update.py" "$BIN_DIR/toren_update.py"
 install -m 644 "$SOURCE_DIR"/tessera/*.py "$BIN_DIR/tessera/"
 install -m 644 "$SOURCE_DIR/toren_tui/__init__.py" "$BIN_DIR/toren_tui/__init__.py"
@@ -150,5 +154,5 @@ case ":$PATH:" in
   *":$BIN_DIR:"*) ;;
   *) echo "Note: $BIN_DIR is not on PATH. Add: export PATH=\"$BIN_DIR:\$PATH\"" ;;
 esac
-echo "Next: run 'toren login' to sign in with Puter, then run: toren"
+echo "Next: run 'toren signup' to create a free Toren AI account, then run: toren"
 echo "Update later with: toren update"
