@@ -17,6 +17,8 @@ Features:
 - Toren AI accounts (100M tokens/month, 10M tokens/hour) with
   `toren signup`, `toren signin`, `toren account`, and `toren signout`.
 - Opt-in bug-help telemetry (off by default) with `toren telemetry on|off`.
+- Startup loading screen (`core.py`) that checks updates, launches the UI
+  engine, starts the main engine, starts the interface, then finishes loading.
 
 Standard library only (the optional local proxy uses Node.js 18+).
 """
@@ -25,11 +27,13 @@ from __future__ import annotations
 
 import argparse
 import atexit
+import contextlib
 import difflib
 import fnmatch
 import glob as globlib
 import hashlib
 import http.client
+import io
 import itertools
 import json
 import os
@@ -59,6 +63,7 @@ _RELEASE_INSTALL_URL = (
 
 try:
     from toren_platform import IS_WINDOWS, RawInput, kill_process, shell_command
+    import core
     import toren_account
     import toren_telemetry
 except ModuleNotFoundError as _exc:
@@ -79,7 +84,7 @@ if not IS_WINDOWS:
 # Configuration and palette
 # ---------------------------------------------------------------------------
 
-VERSION = "1.4.1"
+VERSION = "1.4.2"
 INSTALL_URL = _RELEASE_INSTALL_URL
 INSTALL_COMMAND = f"curl -fsSL {INSTALL_URL} | bash"
 
@@ -5014,35 +5019,152 @@ def main() -> int:
 
     telemetry_start(command="run")
     telemetry_emit("cli_start", version=VERSION, argv=toren_telemetry.sanitize_argv(sys.argv[1:]))
-    prepared = prepare(args)
-    if prepared is None:
-        return 1
-    base, models, history, resume_error = prepared
 
     use_tui = (
         sys.stdin.isatty()
         and sys.stdout.isatty()
         and os.environ.get("TOREN_PLAIN") != "1"
     )
-    if use_tui:
+    force_update_check = (
+        str(os.environ.get("TOREN_CHECK_UPDATES", "")).strip().lower()
+        in ("1", "true", "yes", "on")
+    )
+    update_enabled = use_tui or force_update_check
+    startup_state: dict = {}
+    engine_output = {"text": ""}
+    tui_class: dict = {"class": None}
+    fallback_messages: list[str] = []
+
+    def _check_updates(version: str) -> dict:
+        if not update_enabled:
+            info = {
+                "status": "skipped",
+                "detail": "Update check skipped",
+                "cached": False,
+            }
+            startup_state["update"] = info
+            return info
+        info = core.check_for_updates(version)
+        startup_state["update"] = info
+        telemetry_emit(
+            "update_check",
+            status=info.get("status", ""),
+            latest=info.get("latest", ""),
+            cached=bool(info.get("cached")),
+        )
+        return info
+
+    def _load_ui() -> tuple[object | None, str]:
+        if not use_tui:
+            telemetry_emit("ui_engine_load", mode="plain", ok=True)
+            return None, "Plain mode"
         try:
             from toren_app import TuiApp
         except Exception as exc:
-            print(
+            fallback_messages.append(
                 f"{DIM}Tessera TUI unavailable ({exc}); falling back to plain mode{RESET}"
             )
-        else:
-            app = TuiApp(
-                core=sys.modules[__name__],
-                base=base,
-                models=models,
-                history=history,
-                resume_error=resume_error,
+            telemetry_emit("ui_engine_load", mode="tui", ok=False, error=str(exc))
+            return None, "Plain fallback"
+        tui_class["class"] = TuiApp
+        telemetry_emit("ui_engine_load", mode="tui", ok=True)
+        return TuiApp, "Tessera TUI"
+
+    def _start_engine() -> tuple[object, str]:
+        telemetry_emit("main_engine_start")
+        buffer = io.StringIO()
+        try:
+            with contextlib.redirect_stdout(buffer), contextlib.redirect_stderr(buffer):
+                prepared = prepare(args)
+        except BaseException as exc:
+            engine_output["text"] = buffer.getvalue()
+            telemetry_emit(
+                "main_engine_error", error=f"{type(exc).__name__}: {exc}"
             )
-            return app.run()
+            raise core.StartupAbort(
+                f"{type(exc).__name__}: {exc}", output=engine_output["text"]
+            ) from exc
+        engine_output["text"] = buffer.getvalue()
+        if prepared is None:
+            telemetry_emit("main_engine_error", error="prepare_failed")
+            raise core.StartupAbort(
+                "startup aborted", output=engine_output["text"]
+            )
+        telemetry_emit("main_engine_ready", model=STATE.get("model", ""))
+        return prepared, "Account, config, and models ready"
+
+    def _start_interface(prepared: object) -> tuple[object | None, str]:
+        nonlocal use_tui
+        base, models, history, resume_error = prepared  # type: ignore[misc]
+        if use_tui and tui_class["class"] is not None:
+            try:
+                update_info = startup_state.get("update") or {}
+                notice = ""
+                if update_info.get("status") == "available" and update_info.get("latest"):
+                    notice = (
+                        f"Update {update_info['latest']} available"
+                        " \u00b7 run `toren update`"
+                    )
+                app = tui_class["class"](
+                    core=sys.modules[__name__],
+                    base=base,
+                    models=models,
+                    history=history,
+                    resume_error=resume_error,
+                    startup_notice=notice or None,
+                )
+            except Exception as exc:
+                fallback_messages.append(
+                    f"{DIM}Tessera TUI failed ({exc}); falling back to plain mode{RESET}"
+                )
+                use_tui = False
+                telemetry_emit("interface_start", mode="tui", ok=False, error=str(exc))
+                return None, "Plain fallback"
+            telemetry_emit("interface_start", mode="tui", ok=True)
+            return app, "Tessera TUI"
+        telemetry_emit("interface_start", mode="plain", ok=True)
+        return None, "Plain interface"
+
+    started = core.run_startup(
+        VERSION,
+        interactive=use_tui,
+        check_updates=_check_updates,
+        load_ui=_load_ui,
+        start_engine=_start_engine,
+        start_interface=_start_interface,
+    )
+    telemetry_emit(
+        "startup_complete",
+        ok=started.ok,
+        failed_step=started.failed_step,
+        error=started.error,
+        update_status=(started.update or {}).get("status", ""),
+    )
+    if engine_output["text"]:
+        sys.stdout.write(engine_output["text"])
+        sys.stdout.flush()
+    for message in fallback_messages:
+        print(message)
+    if started.failed_step >= 0:
+        if started.error and started.error != "startup aborted":
+            print(f"{RED}{started.error}{RESET}", file=sys.stderr)
+        return 1
+    update_info = started.update or {}
+    update_notice = ""
+    if update_info.get("status") == "available" and update_info.get("latest"):
+        update_notice = (
+            f"Update {update_info['latest']} available. "
+            f"Run `toren update` to install it."
+        )
+    if started.interface is not None:
+        return started.interface.run()
 
     atexit.register(restore_terminal)
     print_banner()
+    if update_notice:
+        print(f"{DIM}{update_notice}{RESET}")
+    prepared = started.engine
+    resume_error = prepared[3] if prepared else None
     if resume_error:
         result_line(False, resume_error)
     prompt = Prompt()

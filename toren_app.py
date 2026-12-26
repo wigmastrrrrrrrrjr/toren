@@ -550,7 +550,9 @@ def draw_panel(
 
 
 class TuiApp(Application):
-    def __init__(self, core, base, models, history, resume_error=None) -> None:
+    def __init__(
+        self, core, base, models, history, resume_error=None, startup_notice=None
+    ) -> None:
         super().__init__()
         self.core = core
         self.core_base = base
@@ -590,6 +592,9 @@ class TuiApp(Application):
         self._rebuild_history()
         if resume_error:
             self.entries.append(InfoEntry(resume_error, "warn"))
+            self.version += 1
+        if startup_notice:
+            self.entries.append(InfoEntry(str(startup_notice), "info"))
             self.version += 1
         self._telemetry(
             "tui_start",

@@ -199,6 +199,18 @@ hourly 45 / 10,000,000 used (9,999,955 left), resets 2026-12-26T17:00:00.000Z ·
 
 When you're close to a limit, the bar turns amber, then red. Usage is tied to your account. The hourly limit resets at the next UTC hour and the monthly limit resets on the first day of the next UTC month.
 
+## Startup
+
+On an interactive start, `toren` runs the loading screen in `core.py` before opening the TUI. It performs these steps in order:
+
+1. Checks for updates
+2. Launches the UI engine
+3. Starts the main engine (account, config, and models)
+4. Starts the interface
+5. Done loading
+
+The update check is cached for six hours, has a short timeout, and never blocks startup or installs anything automatically. Set `TOREN_NO_UPDATE_CHECK=1` to skip it, or `TOREN_CHECK_UPDATES=1` to enable it for plain-mode runs. When a newer release is available, Toren shows a notice and leaves installation to `toren update`.
+
 ## TUI
 
 When stdin and stdout are TTYs and `TOREN_PLAIN` is not `1`, Toren uses the full-screen TUI.
@@ -299,6 +311,8 @@ Environment variables:
 | `TOREN_AI_URL` | Toren AI worker root URL |
 | `TOREN_AI_TOKEN` | Toren AI session token for this process only |
 | `TOREN_TELEMETRY_URL` | Override the telemetry endpoint |
+| `TOREN_NO_UPDATE_CHECK` | Set to `1` to skip the startup update check |
+| `TOREN_CHECK_UPDATES` | Set to `1` to run the update check in plain mode |
 | `PUTER_TOKEN_FILE` | Puter token path for local proxy login |
 
 ## Development

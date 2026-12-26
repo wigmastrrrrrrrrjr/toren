@@ -28,6 +28,7 @@ import toren_update  # noqa: E402
 
 RUNTIME_FILES = (
     "toren",
+    "core.py",
     "toren_app.py",
     "toren_account.py",
     "toren_auth.py",

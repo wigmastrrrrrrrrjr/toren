@@ -30,6 +30,7 @@ MAX_ASSET_BYTES = 16 * 1024 * 1024
 MAX_EXTRACT_BYTES = 64 * 1024 * 1024
 REQUIRED_FILES = (
     "toren",
+    "core.py",
     "toren_app.py",
     "toren_account.py",
     "toren_auth.py",
@@ -216,6 +217,7 @@ def install_tree(root: Path, bin_dir: Path) -> None:
     bin_dir.mkdir(parents=True, exist_ok=True)
     files = [
         root / "toren",
+        root / "core.py",
         root / "toren_app.py",
         root / "toren_account.py",
         root / "toren_auth.py",

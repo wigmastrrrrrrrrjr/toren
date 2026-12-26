@@ -6,6 +6,7 @@
 #
 # Runtime layout installed:
 #   $BIN_DIR/toren
+#   $BIN_DIR/core.py
 #   $BIN_DIR/toren_app.py
 #   $BIN_DIR/toren_auth.py
 #   $BIN_DIR/toren_account.py
@@ -73,7 +74,7 @@ else
   SCRIPT_DIR=""
 fi
 
-if [ -n "$SCRIPT_DIR" ] && [ -f "$SCRIPT_DIR/toren" ] && [ -f "$SCRIPT_DIR/toren_auth.py" ] && [ -f "$SCRIPT_DIR/toren_update.py" ]; then
+if [ -n "$SCRIPT_DIR" ] && [ -f "$SCRIPT_DIR/toren" ] && [ -f "$SCRIPT_DIR/core.py" ] && [ -f "$SCRIPT_DIR/toren_auth.py" ] && [ -f "$SCRIPT_DIR/toren_update.py" ]; then
   SOURCE_DIR="$SCRIPT_DIR"
 else
   TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/toren-install.XXXXXX")"
@@ -116,7 +117,7 @@ else
   fi
 fi
 
-for required in toren toren_app.py toren_account.py toren_auth.py toren_platform.py toren_telemetry.py toren_update.py puter-proxy tessera/__init__.py toren_tui/__init__.py; do
+for required in toren core.py toren_app.py toren_account.py toren_auth.py toren_platform.py toren_telemetry.py toren_update.py puter-proxy tessera/__init__.py toren_tui/__init__.py; do
   if [ ! -f "$SOURCE_DIR/$required" ]; then
     echo "install.sh: missing $required in $SOURCE_DIR" >&2
     exit 1
@@ -126,6 +127,7 @@ done
 mkdir -p "$BIN_DIR/tessera" "$BIN_DIR/toren_tui"
 install -m 755 "$SOURCE_DIR/toren" "$BIN_DIR/toren"
 install -m 755 "$SOURCE_DIR/puter-proxy" "$BIN_DIR/puter-proxy"
+install -m 644 "$SOURCE_DIR/core.py" "$BIN_DIR/core.py"
 install -m 644 "$SOURCE_DIR/toren_app.py" "$BIN_DIR/toren_app.py"
 install -m 644 "$SOURCE_DIR/toren_auth.py" "$BIN_DIR/toren_auth.py"
 install -m 644 "$SOURCE_DIR/toren_account.py" "$BIN_DIR/toren_account.py"
