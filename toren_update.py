@@ -234,6 +234,31 @@ def install_tree(root: Path, bin_dir: Path) -> None:
         _atomic_install(source, bin_dir / rel, mode)
 
 
+def install_release(
+    asset_url: str,
+    bin_dir: str | os.PathLike[str] | None = None,
+    *,
+    timeout: int = 30,
+) -> Path:
+    """Download, verify, and install a release archive.
+
+    Returns the directory the runtime files were installed into. Raises
+    UpdateError when the archive cannot be downloaded, validated, or installed.
+    """
+    target = Path(bin_dir or default_bin_dir()).expanduser()
+    data = download_asset(asset_url, timeout=timeout)
+    with tempfile.TemporaryDirectory(prefix="toren-update-") as tmp:
+        tmp_path = Path(tmp)
+        extract_release(data, tmp_path)
+        root = find_source_root(tmp_path)
+        verify_source(root)
+        try:
+            install_tree(root, target)
+        except OSError as exc:
+            raise UpdateError(f"could not install into {target}: {exc}") from exc
+    return target
+
+
 def update_toren(
     current_version: str,
     bin_dir: str | os.PathLike[str] | None = None,
@@ -269,28 +294,14 @@ def update_toren(
         latest = tag
     say(f"Downloading Toren {latest}...")
     try:
-        data = download_asset(asset_url)
+        installed_to = install_release(asset_url, bin_dir=target)
     except UpdateError as exc:
         say(f"Update failed: {exc}")
-        say(f"Reinstall with: {INSTALL_COMMAND}")
+        if "could not download" in str(exc) or "could not install" in str(exc):
+            say(f"Reinstall with: {INSTALL_COMMAND}")
         return 1
 
-    with tempfile.TemporaryDirectory(prefix="toren-update-") as tmp:
-        tmp_path = Path(tmp)
-        try:
-            extract_release(data, tmp_path)
-            root = find_source_root(tmp_path)
-            verify_source(root)
-        except UpdateError as exc:
-            say(f"Update failed: {exc}")
-            return 1
-        try:
-            install_tree(root, target)
-        except OSError as exc:
-            say(f"Update failed: could not install into {target}: {exc}")
-            return 1
-
-    say(f"Updated Toren to {latest} in {target}")
+    say(f"Updated Toren to {latest} in {installed_to}")
     say("Run `toren --version` to confirm.")
     return 0
 

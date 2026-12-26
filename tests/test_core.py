@@ -52,6 +52,7 @@ class UpdateCheckTest(unittest.TestCase):
             )
             self.assertEqual(first["status"], "available")
             self.assertEqual(first["latest"], "1.4.5")
+            self.assertEqual(first["asset_url"], "https://example.invalid/toren.tar.gz")
             self.assertFalse(first["cached"])
             self.assertEqual(len(calls), 1)
             self.assertTrue(cache.is_file())
@@ -60,6 +61,7 @@ class UpdateCheckTest(unittest.TestCase):
                 "1.4.2", cache_path=cache, fetcher=fetcher, now=1100.0
             )
             self.assertEqual(second["status"], "available")
+            self.assertEqual(second["asset_url"], "https://example.invalid/toren.tar.gz")
             self.assertTrue(second["cached"])
             self.assertEqual(len(calls), 1)
 
@@ -110,6 +112,133 @@ class UpdateCheckTest(unittest.TestCase):
                 )
             self.assertEqual(result["status"], "skipped")
             self.assertFalse(cache.exists())
+
+
+class AutoUpdateTest(unittest.TestCase):
+    def test_check_and_update_installs_newer_release(self) -> None:
+        calls: list[dict] = []
+
+        def installer(info: dict) -> dict:
+            calls.append(dict(info))
+            return {"ok": True, "version": info["latest"], "target": "/tmp/fake-bin"}
+
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.dict(
+            os.environ,
+            {"TOREN_NO_AUTO_UPDATE": "", "TOREN_AUTO_UPDATE_ATTEMPTED": ""},
+        ):
+            result = core.check_and_update(
+                "1.4.2",
+                installer=installer,
+                cache_path=Path(tmp) / "cache.json",
+                fetcher=lambda url, timeout: (
+                    "v1.4.5",
+                    "https://example.invalid/toren.tar.gz",
+                ),
+            )
+        self.assertEqual(result["status"], "updated")
+        self.assertTrue(result["installed"])
+        self.assertEqual(result["installed_version"], "1.4.5")
+        self.assertEqual(result["target"], "/tmp/fake-bin")
+        self.assertIn("Updated to 1.4.5", result["detail"])
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(
+            calls[0]["asset_url"], "https://example.invalid/toren.tar.gz"
+        )
+
+    def test_auto_update_can_be_disabled(self) -> None:
+        installer = mock.Mock()
+        with mock.patch.dict(os.environ, {"TOREN_NO_AUTO_UPDATE": "1"}):
+            result = core.auto_update_cli(
+                "1.4.2",
+                {"status": "available", "latest": "1.4.5"},
+                installer=installer,
+            )
+        self.assertEqual(result["status"], "available")
+        self.assertFalse(result.get("installed", False))
+        installer.assert_not_called()
+
+    def test_auto_update_ignores_current_and_older_versions(self) -> None:
+        installer = mock.Mock()
+        current = core.auto_update_cli(
+            "1.4.2",
+            {"status": "current", "latest": "1.4.2"},
+            installer=installer,
+        )
+        older = core.auto_update_cli(
+            "1.4.2",
+            {"status": "available", "latest": "1.4.1"},
+            installer=installer,
+        )
+        self.assertEqual(current["status"], "current")
+        self.assertEqual(older["status"], "available")
+        installer.assert_not_called()
+
+    def test_auto_update_failure_is_reported_without_raising(self) -> None:
+        def installer(info: dict) -> dict:
+            raise RuntimeError("offline")
+
+        result = core.auto_update_cli(
+            "1.4.2",
+            {"status": "available", "latest": "1.4.5"},
+            installer=installer,
+        )
+        self.assertEqual(result["status"], "update_failed")
+        self.assertFalse(result["installed"])
+        self.assertEqual(result["error"], "offline")
+        self.assertIn("Update 1.4.5 failed; continuing", result["detail"])
+
+    def test_auto_update_loop_guard_suppresses_restart(self) -> None:
+        installer = mock.Mock()
+        with mock.patch.dict(
+            os.environ, {"TOREN_AUTO_UPDATE_ATTEMPTED": "1.4.5"}
+        ):
+            result = core.auto_update_cli(
+                "1.4.2",
+                {"status": "available", "latest": "1.4.5"},
+                installer=installer,
+            )
+        self.assertEqual(result["status"], "updated")
+        self.assertTrue(result["installed"])
+        self.assertTrue(result["restart_suppressed"])
+        self.assertIn("Updated to 1.4.5", result["detail"])
+        installer.assert_not_called()
+
+    def test_default_auto_installer_uses_asset_url(self) -> None:
+        import toren_update
+
+        with mock.patch.object(
+            toren_update, "install_release", return_value=Path("/tmp/fake-bin")
+        ) as install:
+            result = core._default_auto_installer(
+                {
+                    "latest": "v1.4.5",
+                    "asset_url": "https://example.invalid/toren.tar.gz",
+                }
+            )
+        self.assertTrue(result["ok"])
+        self.assertEqual(result["version"], "1.4.5")
+        self.assertEqual(result["target"], "/tmp/fake-bin")
+        install.assert_called_once_with(
+            "https://example.invalid/toren.tar.gz", timeout=30
+        )
+
+    def test_default_auto_installer_fetches_missing_asset_url(self) -> None:
+        import toren_update
+
+        with mock.patch.object(
+            toren_update,
+            "fetch_release",
+            return_value=("v1.4.6", "https://example.invalid/new.tar.gz"),
+        ) as fetch, mock.patch.object(
+            toren_update, "install_release", return_value=Path("/tmp/fake-bin")
+        ) as install:
+            result = core._default_auto_installer({"latest": "v1.4.5"})
+        self.assertTrue(result["ok"])
+        self.assertEqual(result["version"], "1.4.6")
+        fetch.assert_called_once_with(timeout=15)
+        install.assert_called_once_with(
+            "https://example.invalid/new.tar.gz", timeout=30
+        )
 
 
 class StartupTest(unittest.TestCase):
@@ -192,6 +321,36 @@ class StartupTest(unittest.TestCase):
         self.assertIn("Toren AI requires a free account.", result.output)
         self.assertEqual(result.screen.states[2], "failed")
         self.assertTrue(result.screen.closed)
+
+    def test_restart_after_update_exits_before_loading_ui(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            launcher = Path(tmp) / "toren"
+            launcher.write_text("#!/usr/bin/env python3\n", encoding="utf-8")
+            called: list[str] = []
+
+            def load_ui() -> None:
+                called.append("ui")
+
+            result = core.run_startup(
+                "1.4.2",
+                interactive=False,
+                check_updates=lambda version: {
+                    "status": "updated",
+                    "installed": True,
+                    "installed_version": "1.4.5",
+                    "latest": "1.4.5",
+                    "target": tmp,
+                    "detail": "Updated to 1.4.5 (restart to use)",
+                },
+                load_ui=load_ui,
+                restart_after_update=True,
+            )
+        self.assertTrue(result.ok)
+        self.assertEqual(called, [])
+        self.assertEqual(result.restart_launcher, str(Path(tmp) / "toren"))
+        self.assertEqual(result.restart_version, "1.4.5")
+        self.assertTrue(result.screen.closed)
+        self.assertEqual(result.screen.states[0], "done")
 
     def test_interactive_screen_draws_all_steps_and_restores_terminal(self) -> None:
         stream = io.StringIO()

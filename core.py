@@ -11,8 +11,8 @@ is ready, and it performs these steps in order:
 4. Starting interface
 5. Done loading
 
-Update checks are cached and never install anything automatically. Standard
-library only.
+Update checks are cached and newer releases are auto-installed unless
+disabled. Update failures never block startup. Standard library only.
 """
 
 from __future__ import annotations
@@ -149,18 +149,25 @@ def _default_fetcher(api_url: str, timeout: float) -> tuple[str, str]:
 
 
 def update_result(
-    current_version: str, latest: str, *, cached: bool = False
+    current_version: str,
+    latest: str,
+    *,
+    cached: bool = False,
+    asset_url: str = "",
 ) -> dict:
     current = normalize_version(current_version)
     latest = normalize_version(latest)
     if is_newer_version(latest, current):
-        return {
+        result = {
             "status": "available",
             "current": current,
             "latest": latest,
             "detail": f"Update {latest} available (run: toren update)",
             "cached": cached,
         }
+        if asset_url:
+            result["asset_url"] = asset_url
+        return result
     return {
         "status": "current",
         "current": current,
@@ -182,9 +189,10 @@ def check_for_updates(
 ) -> dict:
     """Check GitHub for the latest release, using a short-lived cache.
 
-    Never raises for network errors and never installs anything. The returned
-    dictionary always has a ``status`` (current, available, error, skipped)
-    and a short ``detail`` string for the loading screen.
+    Never raises for network errors and never installs anything itself. The
+    returned dictionary always has a ``status`` (current, available, error,
+    skipped) and a short ``detail`` string for the loading screen. Available
+    updates include the release ``asset_url`` when known.
     """
     current = normalize_version(current_version)
     if not force and os.environ.get("TOREN_NO_UPDATE_CHECK", "").strip().lower() in _TRUTHY:
@@ -219,16 +227,22 @@ def check_for_updates(
             if cached_status in ("current", "available") and age < UPDATE_CACHE_TTL:
                 latest = normalize_version(cache.get("latest"))
                 if latest:
-                    return update_result(current, latest, cached=True)
+                    return update_result(
+                        current,
+                        latest,
+                        cached=True,
+                        asset_url=str(cache.get("asset_url") or ""),
+                    )
 
     target = api_url or DEFAULT_UPDATE_API
     fetch = fetcher or _default_fetcher
     try:
-        tag, _asset_url = fetch(target, timeout)
+        tag, asset_url = fetch(target, timeout)
         latest = normalize_version(tag)
         if not latest:
             raise ValueError("latest release has no version")
-        result = update_result(current, latest)
+        asset_url = str(asset_url or "")
+        result = update_result(current, latest, asset_url=asset_url)
         _write_cache(
             path,
             {
@@ -236,6 +250,7 @@ def check_for_updates(
                 "tag": str(tag),
                 "latest": latest,
                 "status": result["status"],
+                "asset_url": asset_url,
             },
         )
         return result
@@ -259,6 +274,90 @@ def check_for_updates(
         }
 
 
+def _default_auto_installer(info: dict) -> dict:
+    from toren_update import fetch_release, install_release, normalize_version
+
+    latest = normalize_version(info.get("latest"))
+    asset_url = str(info.get("asset_url") or "").strip()
+    if not asset_url:
+        tag, asset_url = fetch_release(timeout=15)
+        fetched_latest = normalize_version(tag)
+        if fetched_latest:
+            latest = fetched_latest
+    asset_url = str(asset_url or "").strip()
+    if not asset_url:
+        raise RuntimeError("latest release has no download URL")
+    target = install_release(asset_url, timeout=30)
+    return {"ok": True, "version": latest, "target": str(target)}
+
+
+def auto_update_cli(
+    current_version: str,
+    info: dict,
+    *,
+    installer: Callable[[dict], Any] | None = None,
+) -> dict:
+    """Auto-install a newer release when *info* reports one is available.
+
+    Returns a copy of *info* with status ``updated`` on success or
+    ``update_failed`` on failure. Never raises and never blocks startup.
+    Set ``TOREN_NO_AUTO_UPDATE=1`` to keep check-only behavior.
+    """
+    result = dict(info or {})
+    if result.get("status") != "available":
+        return result
+    latest = normalize_version(result.get("latest"))
+    if not latest or not is_newer_version(latest, current_version):
+        return result
+    if os.environ.get("TOREN_NO_AUTO_UPDATE", "").strip().lower() in _TRUTHY:
+        return result
+    attempted = normalize_version(os.environ.get("TOREN_AUTO_UPDATE_ATTEMPTED", ""))
+    if attempted and attempted == latest:
+        result["status"] = "updated"
+        result["installed"] = True
+        result["installed_version"] = latest
+        result["restart_suppressed"] = True
+        result["detail"] = f"Updated to {latest} (restart to use)"
+        return result
+    install = installer or _default_auto_installer
+    try:
+        outcome = install(result)
+    except Exception as exc:
+        outcome = {"ok": False, "error": str(exc) or type(exc).__name__}
+    if isinstance(outcome, dict) and outcome.get("ok"):
+        installed_version = normalize_version(outcome.get("version") or latest)
+        result["status"] = "updated"
+        result["installed"] = True
+        result["installed_version"] = installed_version
+        target = str(outcome.get("target") or "")
+        if target:
+            result["target"] = target
+        result.pop("error", None)
+        result["detail"] = f"Updated to {installed_version} (restart to use)"
+        return result
+    error = ""
+    if isinstance(outcome, dict):
+        error = str(outcome.get("error") or outcome.get("detail") or "")
+    elif isinstance(outcome, str):
+        error = outcome
+    result["status"] = "update_failed"
+    result["installed"] = False
+    result["error"] = error or "could not install update"
+    result["detail"] = f"Update {latest} failed; continuing"
+    return result
+
+
+def check_and_update(
+    current_version: str,
+    *,
+    installer: Callable[[dict], Any] | None = None,
+    **check_kwargs: Any,
+) -> dict:
+    """Check for updates and auto-install a newer release when available."""
+    info = check_for_updates(current_version, **check_kwargs)
+    return auto_update_cli(current_version, info, installer=installer)
+
+
 class StartupAbort(Exception):
     """Stop startup and optionally show captured output."""
 
@@ -277,6 +376,8 @@ class StartupResult:
     output: str = ""
     error: str = ""
     failed_step: int = -1
+    restart_launcher: str = ""
+    restart_version: str = ""
 
     @property
     def ok(self) -> bool:
@@ -508,6 +609,7 @@ def run_startup(
     load_ui: Callable[[], Any] | None = None,
     start_engine: Callable[[], Any] | None = None,
     start_interface: Callable[[Any], Any] | None = None,
+    restart_after_update: bool = False,
     stream: TextIO | None = None,
     delay: float = DEFAULT_STEP_DELAY,
 ) -> StartupResult:
@@ -518,15 +620,19 @@ def run_startup(
     result = StartupResult(screen=screen)
     screen.enter()
     try:
-        # 1. Check for updates. Failures never block startup.
-        screen.step_start(0)
-        try:
+        # 1. Check for updates and auto-install when available. Failures never
+        # block startup.
+        def run_update_step() -> dict:
             if check_updates is None:
-                info = check_for_updates(version)
+                checked = check_for_updates(version)
             else:
-                info = check_updates(version)
-            if not isinstance(info, dict):
-                info = {"status": "current", "detail": str(info or "")}
+                checked = check_updates(version)
+            if not isinstance(checked, dict):
+                checked = {"status": "current", "detail": str(checked or "")}
+            return checked
+
+        try:
+            info = screen.step_wait(0, run_update_step)
         except Exception as exc:
             info = {
                 "status": "error",
@@ -539,6 +645,22 @@ def run_startup(
             or ("Update check skipped" if info.get("status") == "error" else "")
         )
         screen.step_complete(0, detail)
+        if (
+            restart_after_update
+            and isinstance(info, dict)
+            and info.get("status") == "updated"
+            and info.get("installed")
+            and not info.get("restart_suppressed")
+        ):
+            target = str(info.get("target") or "")
+            launcher = os.path.join(target, "toren") if target else ""
+            if launcher and os.path.isfile(launcher):
+                result.restart_launcher = launcher
+                result.restart_version = normalize_version(
+                    info.get("installed_version") or info.get("latest")
+                )
+                screen.abort()
+                return result
 
         # 2. Launch the UI engine.
         try:

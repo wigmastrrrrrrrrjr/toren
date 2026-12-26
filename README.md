@@ -67,6 +67,8 @@ toren update --bin-dir DIR
 
 Use `toren --version` to see the installed version.
 
+Normal interactive starts also auto-update. When the startup update check finds a newer release, Toren downloads, verifies, and installs it, then restarts into the updated CLI before opening the TUI. The manual `toren update` command remains available. Updates never install from untrusted URLs, and failures do not block startup.
+
 ## Toren AI account
 
 Toren AI is free and requires an account. Free accounts include 100 million tokens per month and 10 million tokens per hour, tracked per account.
@@ -211,7 +213,7 @@ On an interactive start, `toren` runs the loading screen in `core.py` before ope
 4. Starts the interface
 5. Done loading
 
-The update check is cached for six hours, has a short timeout, and never blocks startup or installs anything automatically. Set `TOREN_NO_UPDATE_CHECK=1` to skip it, or `TOREN_CHECK_UPDATES=1` to enable it for plain-mode runs. When a newer release is available, Toren shows a notice and leaves installation to `toren update`.
+The update check is cached for six hours and has a short timeout. When a newer release is available, Toren automatically downloads, verifies, and installs it, then restarts into the updated CLI before continuing startup. If an update fails, Toren continues with the current version and shows a notice. Set `TOREN_NO_UPDATE_CHECK=1` to skip the check, `TOREN_NO_AUTO_UPDATE=1` to check without installing, or `TOREN_CHECK_UPDATES=1` to run the update flow in plain mode.
 
 ## TUI
 
@@ -314,6 +316,7 @@ Environment variables:
 | `TOREN_AI_TOKEN` | Toren AI session token for this process only |
 | `TOREN_TELEMETRY_URL` | Override the telemetry endpoint |
 | `TOREN_NO_UPDATE_CHECK` | Set to `1` to skip the startup update check |
+| `TOREN_NO_AUTO_UPDATE` | Set to `1` to check for updates without installing |
 | `TOREN_CHECK_UPDATES` | Set to `1` to run the update check in plain mode |
 | `PUTER_TOKEN_FILE` | Puter token path for local proxy login |
 

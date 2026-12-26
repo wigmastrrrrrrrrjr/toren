@@ -84,7 +84,7 @@ if not IS_WINDOWS:
 # Configuration and palette
 # ---------------------------------------------------------------------------
 
-VERSION = "1.4.2"
+VERSION = "1.4.3"
 INSTALL_URL = _RELEASE_INSTALL_URL
 INSTALL_COMMAND = f"curl -fsSL {INSTALL_URL} | bash"
 
@@ -5035,6 +5035,23 @@ def main() -> int:
     tui_class: dict = {"class": None}
     fallback_messages: list[str] = []
 
+    def _update_notice(info: dict) -> str:
+        status = str(info.get("status") or "")
+        latest = str(info.get("latest") or "")
+        if status == "updated" and latest:
+            return (
+                f"Updated Toren to {latest} "
+                "\u00b7 restart to use the new version"
+            )
+        if status == "update_failed" and latest:
+            return (
+                f"Auto-update to {latest} failed "
+                "\u00b7 run `toren update` to retry"
+            )
+        if status == "available" and latest:
+            return f"Update {latest} available \u00b7 run `toren update`"
+        return ""
+
     def _check_updates(version: str) -> dict:
         if not update_enabled:
             info = {
@@ -5044,13 +5061,15 @@ def main() -> int:
             }
             startup_state["update"] = info
             return info
-        info = core.check_for_updates(version)
+        info = core.check_and_update(version)
         startup_state["update"] = info
         telemetry_emit(
             "update_check",
             status=info.get("status", ""),
             latest=info.get("latest", ""),
             cached=bool(info.get("cached")),
+            installed=bool(info.get("installed")),
+            error=str(info.get("error", ""))[:300],
         )
         return info
 
@@ -5099,12 +5118,7 @@ def main() -> int:
         if use_tui and tui_class["class"] is not None:
             try:
                 update_info = startup_state.get("update") or {}
-                notice = ""
-                if update_info.get("status") == "available" and update_info.get("latest"):
-                    notice = (
-                        f"Update {update_info['latest']} available"
-                        " \u00b7 run `toren update`"
-                    )
+                notice = _update_notice(update_info)
                 app = tui_class["class"](
                     core=sys.modules[__name__],
                     base=base,
@@ -5132,6 +5146,7 @@ def main() -> int:
         load_ui=_load_ui,
         start_engine=_start_engine,
         start_interface=_start_interface,
+        restart_after_update=True,
     )
     telemetry_emit(
         "startup_complete",
@@ -5140,6 +5155,29 @@ def main() -> int:
         error=started.error,
         update_status=(started.update or {}).get("status", ""),
     )
+    if started.restart_launcher:
+        telemetry_emit(
+            "auto_update_restart",
+            version=started.restart_version,
+        )
+        toren_telemetry.flush(timeout=1.0)
+        sys.stdout.flush()
+        sys.stderr.flush()
+        os.environ["TOREN_AUTO_UPDATE_ATTEMPTED"] = started.restart_version
+        try:
+            os.execve(
+                sys.executable,
+                [sys.executable, started.restart_launcher, *sys.argv[1:]],
+                dict(os.environ),
+            )
+        except OSError as exc:
+            print(
+                f"{RED}Toren was updated to {started.restart_version} "
+                f"but could not restart: {exc}. Run `toren` again to use "
+                f"the new version.{RESET}",
+                file=sys.stderr,
+            )
+            return 1
     if engine_output["text"]:
         sys.stdout.write(engine_output["text"])
         sys.stdout.flush()
@@ -5150,12 +5188,7 @@ def main() -> int:
             print(f"{RED}{started.error}{RESET}", file=sys.stderr)
         return 1
     update_info = started.update or {}
-    update_notice = ""
-    if update_info.get("status") == "available" and update_info.get("latest"):
-        update_notice = (
-            f"Update {update_info['latest']} available. "
-            f"Run `toren update` to install it."
-        )
+    update_notice = _update_notice(update_info)
     if started.interface is not None:
         return started.interface.run()
 

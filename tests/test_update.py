@@ -256,6 +256,18 @@ class UpdateTest(unittest.TestCase):
         self.assertIn("Update failed: no network", text)
         self.assertIn(toren_update.INSTALL_COMMAND, text)
 
+    def test_install_release_verifies_runtime_files(self) -> None:
+        archive = build_archive({"toren": b"#!/usr/bin/env python3\n"})
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(
+            toren_update, "download_asset", return_value=archive
+        ):
+            bin_dir = Path(tmp) / "bin"
+            with self.assertRaisesRegex(toren_update.UpdateError, "missing core.py"):
+                toren_update.install_release(
+                    "https://example.test/toren.tar.gz", bin_dir=bin_dir
+                )
+            self.assertFalse(bin_dir.exists())
+
     def test_update_rejects_unsafe_archive(self) -> None:
         archive = build_archive({"../escape": b"no"}, prefix="toren/")
         with tempfile.TemporaryDirectory() as tmp:
