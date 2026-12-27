@@ -15,8 +15,6 @@ const ENCRYPTION_AAD_PREFIX = "toren-ai:v2:";
 const encryptionDerivedCache = new Map();
 const textEncoder = new TextEncoder();
 const textDecoder = new TextDecoder();
-const HOUR_COUNTER_TTL_SECONDS = 2 * 60 * 60;
-const MONTH_COUNTER_TTL_SECONDS = 32 * 24 * 60 * 60;
 const FREE_MODEL_FALLBACK = [
   "deepseek/deepseek-v4.1-flash-1214-free",
   "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free",
@@ -28,6 +26,34 @@ const TELEMETRY_ALIAS_PATH = "/telemetry/bughelp";
 const MAX_TELEMETRY_BYTES = 1024 * 1024;
 const MAX_TELEMETRY_BATCH_EVENTS = 200;
 const TELEMETRY_TTL_SECONDS = 30 * 24 * 60 * 60;
+const MAX_TELEMETRY_DEPTH = 8;
+const MAX_TELEMETRY_STRING = 8192;
+const MAX_TELEMETRY_KEYS = 64;
+const MAX_TELEMETRY_ARRAY = 100;
+const DEFAULT_TELEMETRY_RETENTION_DAYS = 30;
+const DEFAULT_TELEMETRY_MAX_RECORDS = 2000;
+const MAX_API_BYTES = 8 * 1024 * 1024;
+const TELEMETRY_CLIENT_KEYS = new Set([
+  "client",
+  "version",
+  "command",
+  "argv",
+  "platform",
+  "system",
+  "release",
+  "machine",
+  "python",
+  "pid",
+  "cwd",
+  "os",
+  "model",
+  "base",
+  "base_host",
+  "active_provider",
+  "model_count",
+  "available_models",
+  "api_key_present",
+]);
 let freeModelsCache = { expires: 0, upstream: "", ids: null };
 
 const TOS_HTML = `<!doctype html>
@@ -249,67 +275,299 @@ function monthlyLimit(env) {
   return positiveLimit(env.MONTHLY_TOKEN_LIMIT, DEFAULT_MONTHLY_TOKEN_LIMIT);
 }
 
-function usageKey(accountId, windowName, windowValue) {
-  return "usage:" + accountId + ":" + windowName + ":" + windowValue;
-}
-
-async function readCounter(env, key) {
-  if (!env.LIMITS) return 0;
-  const raw = await env.LIMITS.get(key);
-  if (!raw) return 0;
+async function readEncryptedStore(env, store, key, purpose) {
+  if (!store) return null;
+  const raw = await store.get(key);
+  if (!raw) return null;
   try {
-    const decrypted = await decryptJson(env, JSON.parse(raw), "usage");
-    const num = Number(decrypted && decrypted.value);
-    if (Number.isFinite(num) && num > 0) return Math.floor(num);
-  } catch (_) {}
-  const fallback = Number(raw);
-  return Number.isFinite(fallback) && fallback > 0 ? Math.floor(fallback) : 0;
+    return await decryptJson(env, JSON.parse(raw), purpose);
+  } catch (_) {
+    return null;
+  }
 }
 
-async function addCounter(env, key, tokens, ttl) {
-  if (!env.LIMITS || !Number.isFinite(tokens) || tokens <= 0) return;
-  const current = await readCounter(env, key);
-  const next = Math.max(0, Math.floor(current + tokens));
-  const encrypted = await encryptJson(env, { value: next }, "usage");
-  if (!encrypted) return;
-  await env.LIMITS.put(key, JSON.stringify(encrypted), { expirationTtl: ttl });
+async function writeEncryptedStore(env, store, key, value, purpose) {
+  const encrypted = await encryptJson(env, value, purpose);
+  if (!encrypted) throw new Error("encryption is not configured");
+  await store.put(key, JSON.stringify(encrypted));
 }
 
-async function rateLimit(env, scope, ip, limit, windowSeconds) {
-  if (!env.LIMITS || !Number.isFinite(limit) || limit <= 0) return true;
-  const bucket = Math.floor(Date.now() / 1000 / windowSeconds);
-  const key = "ratelimit:" + scope + ":" + String(ip || "unknown") + ":" + String(bucket);
-  const current = await readCounter(env, key);
-  if (current >= limit) return false;
-  await addCounter(env, key, 1, windowSeconds + 5);
-  return true;
+function accountStoreNamespace(env) {
+  return env && env.ACCOUNTS && typeof env.ACCOUNTS.idFromName === "function" && typeof env.ACCOUNTS.get === "function"
+    ? env.ACCOUNTS
+    : null;
+}
+
+async function accountStoreCall(env, name, action, payload = {}) {
+  const ns = accountStoreNamespace(env);
+  if (!ns) throw new Error("ACCOUNTS Durable Object binding is not configured");
+  const stub = ns.get(ns.idFromName(name));
+  const response = await stub.fetch("https://account-store.internal/" + action, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify(payload),
+  });
+  let data = null;
+  try {
+    data = await response.json();
+  } catch (_) {
+    data = null;
+  }
+  if (!response.ok || !data || data.ok !== true) {
+    throw new Error((data && data.error) || "account store request failed");
+  }
+  return data;
+}
+
+function plainJsonResponse(data, status = 200) {
+  return new Response(JSON.stringify(data), {
+    status,
+    headers: { "content-type": "application/json; charset=utf-8" },
+  });
+}
+
+export class AccountStore {
+  constructor(state, env) {
+    this.state = state;
+    this.env = env || {};
+  }
+
+  async fetch(request) {
+    try {
+      const url = new URL(request.url);
+      const action = url.pathname.replace(/^\/+/, "");
+      let payload = {};
+      try {
+        payload = await request.json();
+      } catch (_) {
+        payload = {};
+      }
+      const result = await this.handle(action, payload && typeof payload === "object" ? payload : {});
+      return plainJsonResponse({ ok: true, ...result });
+    } catch (error) {
+      return plainJsonResponse(
+        { ok: false, error: error instanceof Error ? error.message : String(error) },
+        500,
+      );
+    }
+  }
+
+  async handle(action, p) {
+    const storage = this.state.storage;
+    const env = this.env || {};
+    if (action === "usage" || action === "reserve" || action === "settle") {
+      return await storage.transaction(async (txn) => {
+        let state = (await readEncryptedStore(env, txn, "usage-state", "usage")) || {};
+        if (action === "settle") {
+          const currentHour = utcHour();
+          const currentMonth = utcMonth();
+          let hourlyUsed =
+            state.hourKey === currentHour ? Math.max(0, Math.floor(Number(state.hourUsed) || 0)) : 0;
+          let monthlyUsed =
+            state.monthKey === currentMonth ? Math.max(0, Math.floor(Number(state.monthUsed) || 0)) : 0;
+          const delta = Math.max(-1e12, Math.min(1e12, Math.floor(Number(p.delta) || 0)));
+          if (String(p.hourKey || "") === currentHour) {
+            hourlyUsed = Math.max(0, hourlyUsed + delta);
+          }
+          if (String(p.monthKey || "") === currentMonth) {
+            monthlyUsed = Math.max(0, monthlyUsed + delta);
+          }
+          state.hourKey = currentHour;
+          state.monthKey = currentMonth;
+          state.hourUsed = hourlyUsed;
+          state.monthUsed = monthlyUsed;
+          await writeEncryptedStore(env, txn, "usage-state", state, "usage");
+          return { hourlyUsed, monthlyUsed };
+        }
+        const hourKey = String(p.hourKey || utcHour());
+        const monthKey = String(p.monthKey || utcMonth());
+        if (state.hourKey !== hourKey) state.hourUsed = 0;
+        if (state.monthKey !== monthKey) state.monthUsed = 0;
+        state.hourKey = hourKey;
+        state.monthKey = monthKey;
+        let hourlyUsed = Math.max(0, Math.floor(Number(state.hourUsed) || 0));
+        let monthlyUsed = Math.max(0, Math.floor(Number(state.monthUsed) || 0));
+        if (action === "usage") {
+          return { hourlyUsed, monthlyUsed };
+        }
+        const hLimit = Math.max(1, Math.floor(Number(p.hourlyLimit) || hourlyLimit(env)));
+        const mLimit = Math.max(1, Math.floor(Number(p.monthlyLimit) || monthlyLimit(env)));
+        if (hourlyUsed >= hLimit) {
+          return { allowed: false, limited: "hourly", reserved: 0, hourlyUsed, monthlyUsed, hourlyUsedBefore: hourlyUsed, monthlyUsedBefore: monthlyUsed };
+        }
+        if (monthlyUsed >= mLimit) {
+          return { allowed: false, limited: "monthly", reserved: 0, hourlyUsed, monthlyUsed, hourlyUsedBefore: hourlyUsed, monthlyUsedBefore: monthlyUsed };
+        }
+        const requested = Math.max(0, Math.floor(Number(p.tokens) || 0));
+        const hourlyUsedBefore = hourlyUsed;
+        const monthlyUsedBefore = monthlyUsed;
+        if (requested > 0) {
+          if (hourlyUsed + requested > hLimit) {
+            return { allowed: false, limited: "hourly", reserved: 0, hourlyUsed, monthlyUsed, hourlyUsedBefore, monthlyUsedBefore };
+          }
+          if (monthlyUsed + requested > mLimit) {
+            return { allowed: false, limited: "monthly", reserved: 0, hourlyUsed, monthlyUsed, hourlyUsedBefore, monthlyUsedBefore };
+          }
+        }
+        hourlyUsed += requested;
+        monthlyUsed += requested;
+        state.hourUsed = hourlyUsed;
+        state.monthUsed = monthlyUsed;
+        await writeEncryptedStore(env, txn, "usage-state", state, "usage");
+        return { allowed: true, limited: "", reserved: requested, hourlyUsed, monthlyUsed, hourlyUsedBefore, monthlyUsedBefore };
+      });
+    }
+    if (action === "rateLimit" || action === "rateLimitPeek") {
+      return await storage.transaction(async (txn) => {
+        const bucket = String(p.bucket || "");
+        const limit = Math.max(0, Math.floor(Number(p.limit) || 0));
+        const ttlSeconds = Math.max(1, Math.floor(Number(p.ttlSeconds) || 300));
+        const stored = (await readEncryptedStore(env, txn, "rate-buckets", "usage")) || {};
+        const buckets = stored.buckets && typeof stored.buckets === "object" ? stored.buckets : {};
+        const nowSec = Math.floor(Date.now() / 1000);
+        const pruned = {};
+        for (const [key, entry] of Object.entries(buckets)) {
+          if (entry && typeof entry === "object" && Number(entry.expires_at) > nowSec) {
+            pruned[key] = entry;
+          }
+        }
+        let current = pruned[bucket] ? Math.max(0, Math.floor(Number(pruned[bucket].count) || 0)) : 0;
+        if (current >= limit) return { allowed: false, current };
+        if (action === "rateLimitPeek") return { allowed: true, current };
+        current += 1;
+        pruned[bucket] = { count: current, expires_at: nowSec + ttlSeconds };
+        await writeEncryptedStore(env, txn, "rate-buckets", { buckets: pruned }, "usage");
+        return { allowed: true, current };
+      });
+    }
+    if (action === "claimEmail") {
+      return await storage.transaction(async (txn) => {
+        const existing = await readEncryptedStore(env, txn, "email-claim", "email-index");
+        const staleMs = 5 * 60 * 1000;
+        if (existing && existing.accountId) {
+          const age = Date.now() - Number(existing.created_at || 0);
+          if (age >= 0 && age < staleMs) {
+            return { claimed: false, accountId: String(existing.accountId) };
+          }
+        }
+        await writeEncryptedStore(
+          env,
+          txn,
+          "email-claim",
+          { accountId: String(p.accountId || ""), created_at: Date.now() },
+          "email-index",
+        );
+        return { claimed: true };
+      });
+    }
+    if (action === "releaseEmail") {
+      return await storage.transaction(async (txn) => {
+        const existing = await readEncryptedStore(env, txn, "email-claim", "email-index");
+        if (existing && existing.accountId && existing.accountId === String(p.accountId || "")) {
+          await txn.delete("email-claim");
+        }
+        return {};
+      });
+    }
+    throw new Error("unknown account store action");
+  }
 }
 
 async function getAccountUsage(env, accountId) {
-  const hourlyUsed = await readCounter(env, usageKey(accountId, "hour", utcHour()));
-  const monthlyUsed = await readCounter(env, usageKey(accountId, "month", utcMonth()));
+  const result = await accountStoreCall(env, "usage:" + accountId, "usage", {
+    hourKey: utcHour(),
+    monthKey: utcMonth(),
+  });
+  const hourlyUsed = Math.max(0, Math.floor(Number(result.hourlyUsed) || 0));
+  const monthlyUsed = Math.max(0, Math.floor(Number(result.monthlyUsed) || 0));
+  return usageFromCounters(env, hourlyUsed, monthlyUsed);
+}
+
+function usageFromCounters(env, hourlyUsed, monthlyUsed) {
   const hLimit = hourlyLimit(env);
   const mLimit = monthlyLimit(env);
   return {
     hourly: {
       limit: hLimit,
-      used: hourlyUsed,
+      used: Math.max(0, hourlyUsed),
       remaining: Math.max(0, hLimit - hourlyUsed),
       reset: nextUtcHour(),
     },
     monthly: {
       limit: mLimit,
-      used: monthlyUsed,
+      used: Math.max(0, monthlyUsed),
       remaining: Math.max(0, mLimit - monthlyUsed),
       reset: nextUtcMonth(),
     },
   };
 }
 
-async function addAccountUsage(env, accountId, tokens) {
-  if (!env.LIMITS || !Number.isFinite(tokens) || tokens <= 0) return;
-  await addCounter(env, usageKey(accountId, "hour", utcHour()), tokens, HOUR_COUNTER_TTL_SECONDS);
-  await addCounter(env, usageKey(accountId, "month", utcMonth()), tokens, MONTH_COUNTER_TTL_SECONDS);
+async function reserveAccountUsage(env, accountId, tokens) {
+  const hourKey = utcHour();
+  const monthKey = utcMonth();
+  const hLimit = hourlyLimit(env);
+  const mLimit = monthlyLimit(env);
+  const requested = Math.max(0, Math.floor(Number(tokens) || 0));
+  const result = await accountStoreCall(env, "usage:" + accountId, "reserve", {
+    hourKey,
+    monthKey,
+    tokens: requested,
+    hourlyLimit: hLimit,
+    monthlyLimit: mLimit,
+  });
+  const hourlyUsed = Math.max(0, Math.floor(Number(result.hourlyUsed) || 0));
+  const monthlyUsed = Math.max(0, Math.floor(Number(result.monthlyUsed) || 0));
+  const hourlyUsedBefore = Math.max(0, Math.floor(Number(result.hourlyUsedBefore ?? result.hourlyUsed) || 0));
+  const monthlyUsedBefore = Math.max(0, Math.floor(Number(result.monthlyUsedBefore ?? result.monthlyUsed) || 0));
+  return {
+    allowed: Boolean(result.allowed),
+    limited: result.limited === "monthly" ? "monthly" : result.limited === "hourly" ? "hourly" : "",
+    reserved: Math.max(0, Math.floor(Number(result.reserved) || 0)),
+    hourKey,
+    monthKey,
+    hourlyUsed,
+    monthlyUsed,
+    usage: usageFromCounters(env, hourlyUsed, monthlyUsed),
+    usageBefore: usageFromCounters(env, hourlyUsedBefore, monthlyUsedBefore),
+  };
+}
+
+async function settleAccountUsage(env, accountId, reservation, actualTokens) {
+  if (!reservation) return;
+  const actual = Math.max(0, Math.floor(Number(actualTokens) || 0));
+  const reserved = Math.max(0, Math.floor(Number(reservation.reserved) || 0));
+  if (!actual && !reserved) return;
+  await accountStoreCall(env, "usage:" + accountId, "settle", {
+    hourKey: reservation.hourKey,
+    monthKey: reservation.monthKey,
+    delta: actual - reserved,
+  });
+}
+
+async function rateLimitWithMode(env, scope, subject, limit, windowSeconds, increment = true) {
+  if (!Number.isFinite(limit) || limit <= 0) return { allowed: true, current: 0 };
+  const clean = String(subject || "unknown").slice(0, 512);
+  const digest = await sha256Hex(scope + "::" + clean);
+  const bucket = Math.floor(Date.now() / 1000 / Math.max(1, windowSeconds));
+  const result = await accountStoreCall(
+    env,
+    "ratelimit:" + scope + ":" + digest,
+    increment ? "rateLimit" : "rateLimitPeek",
+    { bucket, limit, ttlSeconds: Math.max(1, windowSeconds) + 5 },
+  );
+  return {
+    allowed: Boolean(result.allowed),
+    current: Math.max(0, Math.floor(Number(result.current) || 0)),
+  };
+}
+
+async function rateLimit(env, scope, subject, limit, windowSeconds) {
+  const result = await rateLimitWithMode(env, scope, subject, limit, windowSeconds, true);
+  return result.allowed;
+}
+
+async function rateLimitPeek(env, scope, subject, limit, windowSeconds) {
+  return await rateLimitWithMode(env, scope, subject, limit, windowSeconds, false);
 }
 
 function limitHeaders(usage) {
@@ -426,6 +684,21 @@ async function filterModelsResponse(response, freeIds) {
   }
 }
 
+function estimateReservationTokens(payload, rawBody) {
+  const prompt = Math.ceil(String(rawBody || "").length / 4);
+  let completion = 2048;
+  if (payload && typeof payload === "object") {
+    for (const key of ["max_tokens", "max_completion_tokens", "max_output_tokens"]) {
+      const value = Number(payload[key]);
+      if (Number.isFinite(value) && value > 0) {
+        completion = Math.min(200000, Math.floor(value));
+        break;
+      }
+    }
+  }
+  return Math.max(1, Math.min(200000, prompt + completion));
+}
+
 function extractTotalTokens(obj) {
   if (!obj || typeof obj !== "object") return 0;
   const usage = obj.usage;
@@ -455,7 +728,15 @@ function trackStreamingTokens(response, onTokens) {
   if (!contentType.includes("text/event-stream") || !response.body) return response;
   let buffer = "";
   let total = 0;
+  let reported = false;
   const decoder = new TextDecoder();
+  const report = async () => {
+    if (reported) return;
+    reported = true;
+    try {
+      await onTokens(total);
+    } catch (_) {}
+  };
   const stream = new ReadableStream({
     async start(controller) {
       const reader = response.body.getReader();
@@ -488,11 +769,19 @@ function trackStreamingTokens(response, onTokens) {
             } catch (_) {}
           }
         }
-        if (total > 0) await onTokens(total);
       } catch (_) {
       } finally {
-        controller.close();
+        await report();
+        try {
+          controller.close();
+        } catch (_) {}
       }
+    },
+    async cancel(reason) {
+      await report();
+      try {
+        await response.body.cancel(reason);
+      } catch (_) {}
     },
   });
   return new Response(stream, { status: response.status, statusText: response.statusText, headers: response.headers });
@@ -925,10 +1214,41 @@ async function parseAuthBody(request, env) {
   return { data };
 }
 
+async function verifySignupBot(request, env, data) {
+  const secret = String(env.TURNSTILE_SECRET || "").trim();
+  if (!secret) return { ok: true };
+  const token = String(
+    data.turnstile_token ||
+      data["cf-turnstile-response"] ||
+      request.headers.get("cf-turnstile-response") ||
+      "",
+  ).trim();
+  if (!token) return { ok: false };
+  try {
+    const form = new URLSearchParams({
+      secret,
+      response: token,
+      remoteip: clientIp(request),
+    });
+    const response = await fetch("https://challenges.cloudflare.com/turnstile/v0/siteverify", {
+      method: "POST",
+      headers: { "content-type": "application/x-www-form-urlencoded" },
+      body: form.toString(),
+    });
+    const result = await response.json().catch(() => null);
+    return { ok: Boolean(response.ok && result && result.success === true) };
+  } catch (_) {
+    return { ok: false };
+  }
+}
+
 async function handleAuth(request, env) {
   const url = new URL(request.url);
   const method = request.method.toUpperCase();
   const path = url.pathname.replace(/\/+$/, "") || "/";
+  if (!accountStoreNamespace(env)) {
+    return authError(503, "Account storage is not configured.", "server_error", request, env);
+  }
 
   if (path === "/auth/signup") {
     if (method !== "POST") return methodNotAllowed(request, env, "POST");
@@ -956,6 +1276,10 @@ async function handleAuth(request, env) {
     if (password.length > MAX_PASSWORD_LENGTH) {
       return authError(400, "Password is too long.", "invalid_password", request, env);
     }
+    const bot = await verifySignupBot(request, env, data);
+    if (!bot.ok) {
+      return authError(403, "Signup verification failed. Complete the challenge and try again.", "bot_check_failed", request, env);
+    }
     const lookup = await lookupEmailIndex(env, email);
     if (lookup.id) {
       if (lookup.legacy) await saveEmailIndex(env, lookup.keys, lookup.id, true);
@@ -977,28 +1301,69 @@ async function handleAuth(request, env) {
     if (!encrypted) {
       return authError(503, "Account encryption is not configured.", "server_error", request, env);
     }
-    await env.LIMITS.put("account:" + id, JSON.stringify(encrypted));
+    const duplicate = () =>
+      authError(409, "An account with this email already exists. Sign in with `toren signin` (or POST /auth/signin).", "email_taken", request, env);
+    let storeClaim;
+    try {
+      storeClaim = await accountStoreCall(env, "email:" + lookup.keys.keyed, "claimEmail", { accountId: id });
+    } catch (_) {
+      return authError(503, "Could not reserve this email address. Try again.", "server_error", request, env);
+    }
+    if (!storeClaim.claimed) {
+      return duplicate();
+    }
+    const releaseClaim = async () => {
+      try {
+        await accountStoreCall(env, "email:" + lookup.keys.keyed, "releaseEmail", { accountId: id });
+      } catch (_) {}
+    };
+    const rollback = async (deleteIndex) => {
+      try {
+        await env.LIMITS.delete("account:" + id);
+      } catch (_) {}
+      if (deleteIndex) {
+        try {
+          await env.LIMITS.delete(lookup.keys.keyed);
+        } catch (_) {}
+      }
+      await releaseClaim();
+    };
+    const createAccount = async () => {
+      await env.LIMITS.put("account:" + id, JSON.stringify(encrypted));
+      if (!(await saveEmailIndex(env, lookup.keys, id))) {
+        await rollback(false);
+        return { error: authError(503, "Account encryption is not configured.", "server_error", request, env) };
+      }
+      const session = await createSession(env, id);
+      if (!session) {
+        await rollback(true);
+        return { error: authError(503, "Account encryption is not configured.", "server_error", request, env) };
+      }
+      const usage = await getAccountUsage(env, id);
+      return {
+        response: json({
+          ok: true,
+          token: session.token,
+          expires_at: session.expiresAt,
+          account: publicAccount(account),
+          usage,
+        }, 201, {}, request, env),
+      };
+    };
     const secondLookup = await lookupEmailIndex(env, email);
-    if (secondLookup.id && secondLookup.id !== id) {
-      await env.LIMITS.delete("account:" + id);
-      return authError(409, "An account with this email already exists. Sign in with `toren signin` (or POST /auth/signin).", "email_taken", request, env);
+    if (secondLookup.id) {
+      await releaseClaim();
+      return duplicate();
     }
-    if (!(await saveEmailIndex(env, lookup.keys, id))) {
-      await env.LIMITS.delete("account:" + id);
-      return authError(503, "Account encryption is not configured.", "server_error", request, env);
+    let created;
+    try {
+      created = await createAccount();
+    } catch (error) {
+      await rollback(true);
+      return authError(503, "Could not create the account. Try again.", "server_error", request, env);
     }
-    const session = await createSession(env, id);
-    if (!session) {
-      return authError(503, "Account encryption is not configured.", "server_error", request, env);
-    }
-    const usage = await getAccountUsage(env, id);
-    return json({
-      ok: true,
-      token: session.token,
-      expires_at: session.expiresAt,
-      account: publicAccount(account),
-      usage,
-    }, 201, {}, request, env);
+    if (created.error) return created.error;
+    return created.response;
   }
 
   if (path === "/auth/signin") {
@@ -1021,15 +1386,21 @@ async function handleAuth(request, env) {
     if (!email || !password) {
       return authError(400, "Email and password are required.", "invalid_request", request, env);
     }
+    const accountGate = await rateLimitPeek(env, "signin-account", email, 10, 900);
+    if (!accountGate.allowed) {
+      return authError(429, "Too many sign-in attempts for this account. Try again later.", "rate_limited", request, env);
+    }
     const lookup = await lookupEmailIndex(env, email);
     const account = lookup.id ? await loadAccountById(env, lookup.id) : null;
     if (!account) {
+      await rateLimit(env, "signin-account", email, 10, 900);
       return authError(401, "Invalid email or password.", "invalid_credentials", request, env);
     }
     const salt = base64ToBytes(account.password_salt);
     const iterations = Number(account.password_iterations) || PBKDF2_ITERATIONS;
     const passwordHash = await hashPassword(password, salt, iterations);
     if (!timingSafeEqualText(passwordHash, account.password_hash)) {
+      await rateLimit(env, "signin-account", email, 10, 900);
       return authError(401, "Invalid email or password.", "invalid_credentials", request, env);
     }
     if (lookup.legacy) {
@@ -1110,11 +1481,124 @@ function telemetryId() {
   return Array.from(bytes).map((b) => b.toString(16).padStart(2, "0")).join("");
 }
 
+class TelemetryValidationError extends Error {
+  constructor(status, message) {
+    super(message);
+    this.status = status;
+  }
+}
+
+function sanitizeTelemetryValue(value, depth = 0) {
+  if (depth > MAX_TELEMETRY_DEPTH) {
+    throw new TelemetryValidationError(400, "Telemetry payload is nested too deeply.");
+  }
+  if (value === null || typeof value === "boolean") return value;
+  if (typeof value === "number") return Number.isFinite(value) ? value : null;
+  if (typeof value === "string") {
+    return value.length > MAX_TELEMETRY_STRING ? value.slice(0, MAX_TELEMETRY_STRING) : value;
+  }
+  if (Array.isArray(value)) {
+    if (value.length > MAX_TELEMETRY_ARRAY) {
+      throw new TelemetryValidationError(413, "Telemetry array is too large.");
+    }
+    return value.map((item) => sanitizeTelemetryValue(item, depth + 1));
+  }
+  if (typeof value === "object") {
+    const keys = Object.keys(value);
+    if (keys.length > MAX_TELEMETRY_KEYS) {
+      throw new TelemetryValidationError(413, "Telemetry object has too many fields.");
+    }
+    const out = {};
+    for (const key of keys) {
+      if (!key || key.length > 128) continue;
+      if (key === "__proto__" || key === "constructor" || key === "prototype") continue;
+      out[key] = sanitizeTelemetryValue(value[key], depth + 1);
+    }
+    return out;
+  }
+  return null;
+}
+
+function sanitizeTelemetryPayload(payload) {
+  if (!payload || typeof payload !== "object" || Array.isArray(payload)) {
+    throw new TelemetryValidationError(400, "Telemetry payload must be a JSON object.");
+  }
+  if (payload.events !== undefined && !Array.isArray(payload.events)) {
+    throw new TelemetryValidationError(400, "Telemetry events must be an array.");
+  }
+  const rawEvents = Array.isArray(payload.events) ? payload.events : [];
+  if (rawEvents.length > MAX_TELEMETRY_BATCH_EVENTS) {
+    throw new TelemetryValidationError(413, "Too many telemetry events in one batch.");
+  }
+  const sanitized = {};
+  if (Number.isFinite(Number(payload.schema))) sanitized.schema = Math.floor(Number(payload.schema));
+  if (Number.isFinite(Number(payload.sent_at))) sanitized.sent_at = Number(payload.sent_at);
+  let installId = "";
+  if (typeof payload.install_id === "string") {
+    const clean = payload.install_id.trim();
+    if (/^[A-Za-z0-9._:-]{1,128}$/.test(clean)) {
+      installId = clean;
+      sanitized.install_id = clean;
+    }
+  }
+  if (payload.client && typeof payload.client === "object" && !Array.isArray(payload.client)) {
+    const client = {};
+    for (const key of Object.keys(payload.client)) {
+      if (!TELEMETRY_CLIENT_KEYS.has(key)) continue;
+      client[key] = sanitizeTelemetryValue(payload.client[key], 1);
+    }
+    sanitized.client = client;
+  }
+  const events = [];
+  for (const rawEvent of rawEvents) {
+    if (!rawEvent || typeof rawEvent !== "object" || Array.isArray(rawEvent)) {
+      throw new TelemetryValidationError(400, "Each telemetry event must be an object.");
+    }
+    const eventName = typeof rawEvent.event === "string" ? rawEvent.event.slice(0, 128) : "";
+    if (!eventName) {
+      throw new TelemetryValidationError(400, "Each telemetry event needs a name.");
+    }
+    const event = { event: eventName };
+    if (Number.isFinite(Number(rawEvent.ts))) event.ts = Number(rawEvent.ts);
+    if (Number.isFinite(Number(rawEvent.seq))) event.seq = Math.floor(Number(rawEvent.seq));
+    if (rawEvent.data !== undefined) event.data = sanitizeTelemetryValue(rawEvent.data, 1);
+    events.push(event);
+  }
+  sanitized.events = events;
+  return { payload: sanitized, installId };
+}
+
+function telemetryTtlSeconds(env) {
+  const days = positiveLimit(env.TELEMETRY_RETENTION_DAYS, DEFAULT_TELEMETRY_RETENTION_DAYS);
+  return Math.max(1, Math.min(90, days)) * 24 * 60 * 60;
+}
+
+function telemetryMaxRecords(env) {
+  return positiveLimit(env.TELEMETRY_MAX_RECORDS, DEFAULT_TELEMETRY_MAX_RECORDS);
+}
+
+async function trimTelemetryRecords(env, maxRecords) {
+  let keys = [];
+  let cursor;
+  do {
+    const listed = await env.LIMITS.list({ prefix: "telemetry:", cursor, limit: 1000 });
+    for (const entry of listed.keys || []) keys.push(entry.name);
+    cursor = listed.list_complete ? undefined : listed.cursor;
+  } while (cursor);
+  if (keys.length <= maxRecords) return;
+  keys.sort();
+  const remove = keys.slice(0, keys.length - maxRecords);
+  for (const key of remove) await env.LIMITS.delete(key);
+}
+
 async function handleTelemetry(request, env, ctx, url) {
   const method = request.method.toUpperCase();
   if (method === "POST") {
     if (!env.LIMITS) {
       return json({ error: { message: "Telemetry storage is not configured.", type: "server_error" } }, 503, {}, request, env);
+    }
+    if (!accountStoreNamespace(env)) {
+      return json({ error: { message: "Telemetry rate limiting is not configured.", type: "server_error" } }, 503, {}, request, env);
     }
     const ip = clientIp(request);
     if (!(await rateLimit(env, "telemetry", ip, 120, 3600))) {
@@ -1124,28 +1608,36 @@ async function handleTelemetry(request, env, ctx, url) {
     if (body.tooLarge) {
       return json({ error: { message: "Telemetry payload is too large.", type: "invalid_request_error" } }, 413, {}, request, env);
     }
-    let payload;
+    let rawPayload;
     try {
-      payload = body.text ? JSON.parse(body.text) : null;
+      rawPayload = body.text ? JSON.parse(body.text) : null;
     } catch (_) {
       return json({ error: { message: "Invalid JSON telemetry payload.", type: "invalid_request_error" } }, 400, {}, request, env);
     }
-    if (!payload || typeof payload !== "object" || Array.isArray(payload)) {
-      return json({ error: { message: "Telemetry payload must be a JSON object.", type: "invalid_request_error" } }, 400, {}, request, env);
+    let sanitized;
+    try {
+      sanitized = sanitizeTelemetryPayload(rawPayload);
+    } catch (error) {
+      if (error instanceof TelemetryValidationError) {
+        return json({ error: { message: error.message, type: "invalid_request_error" } }, error.status, {}, request, env);
+      }
+      throw error;
     }
-    if (payload.events !== undefined && !Array.isArray(payload.events)) {
-      return json({ error: { message: "Telemetry events must be an array.", type: "invalid_request_error" } }, 400, {}, request, env);
+    const headerInstallId = String(request.headers.get("x-toren-install-id") || "").trim();
+    let installId = sanitized.installId;
+    if (!installId && /^[A-Za-z0-9._:-]{1,128}$/.test(headerInstallId)) {
+      installId = headerInstallId;
+      sanitized.payload.install_id = installId;
     }
-    const events = Array.isArray(payload.events) ? payload.events : [];
-    if (events.length > MAX_TELEMETRY_BATCH_EVENTS) {
-      return json({ error: { message: "Too many telemetry events in one batch.", type: "invalid_request_error" } }, 413, {}, request, env);
+    if (installId && !(await rateLimit(env, "telemetry-install", installId, 60, 3600))) {
+      return json({ error: { message: "Too many telemetry requests from this installation. Try again later.", type: "rate_limited" } }, 429, {}, request, env);
     }
     const record = {
       received_at: Date.now(),
-      ip: clientIp(request),
+      ip,
       fingerprint: deviceFingerprint(request),
-      user_agent: request.headers.get("user-agent") || "",
-      payload,
+      user_agent: String(request.headers.get("user-agent") || "").slice(0, 256),
+      payload: sanitized.payload,
     };
     const encrypted = await encryptJson(env, record, "telemetry");
     if (!encrypted) {
@@ -1153,11 +1645,12 @@ async function handleTelemetry(request, env, ctx, url) {
     }
     const id = telemetryId();
     const key = "telemetry:" + String(Date.now()).padStart(13, "0") + ":" + id;
-    await env.LIMITS.put(key, JSON.stringify(encrypted), { expirationTtl: TELEMETRY_TTL_SECONDS });
+    await env.LIMITS.put(key, JSON.stringify(encrypted), { expirationTtl: telemetryTtlSeconds(env) });
+    await trimTelemetryRecords(env, telemetryMaxRecords(env));
     if (ctx && typeof ctx.waitUntil === "function") {
       ctx.waitUntil(recordUsage(env, request).catch(() => {}));
     }
-    return json({ ok: true, id, events: events.length }, 200, {}, request, env);
+    return json({ ok: true, id, events: sanitized.payload.events.length }, 200, {}, request, env);
   }
 
   if (method === "GET") {
@@ -1311,6 +1804,9 @@ export default {
     if (!url.pathname.startsWith("/v1/")) {
       return json({ error: { message: "Not found", type: "not_found" } }, 404, {}, request, env);
     }
+    if (!accountStoreNamespace(env)) {
+      return json({ error: { message: "Account storage is not configured.", type: "server_error" } }, 503, {}, request, env);
+    }
 
     ctx.waitUntil(recordUsage(env, request).catch(() => {}));
 
@@ -1331,38 +1827,42 @@ export default {
       );
     }
 
-    const usage = await getAccountUsage(env, auth.account.id);
-    if (usage.hourly.used >= usage.hourly.limit) {
-      return limitError(request, env, usage, "hourly");
+    const currentUsage = await getAccountUsage(env, auth.account.id);
+    if (currentUsage.hourly.used >= currentUsage.hourly.limit) {
+      return limitError(request, env, currentUsage, "hourly");
     }
-    if (usage.monthly.used >= usage.monthly.limit) {
-      return limitError(request, env, usage, "monthly");
+    if (currentUsage.monthly.used >= currentUsage.monthly.limit) {
+      return limitError(request, env, currentUsage, "monthly");
     }
 
     const keys = parseKeys(env.TOKENROUTER_API_KEYS || env.TOKENROUTER_API_KEY);
     if (keys.length === 0) {
-      return json({ error: { message: "Server is missing TOKENROUTER_API_KEYS. Set it with `wrangler secret put TOKENROUTER_API_KEYS`.", type: "server_error" } }, 500, limitHeaders(usage), request, env);
+      return json({ error: { message: "Server is missing TOKENROUTER_API_KEYS. Set it with `wrangler secret put TOKENROUTER_API_KEYS`.", type: "server_error" } }, 500, limitHeaders(currentUsage), request, env);
     }
 
     const upstreamBase = String(env.UPSTREAM_URL || DEFAULT_UPSTREAM).trim();
     const freeModels = await fetchFreeModels(env, upstreamBase);
     const freeModelSet = new Set(freeModels);
     let upstreamBody;
+    let payload = null;
     if (request.method !== "GET" && request.method !== "HEAD") {
       const contentType = (request.headers.get("content-type") || "").toLowerCase();
       if (!contentType.includes("application/json")) {
-        return json({ error: { message: "The Toren free plan only supports JSON API requests.", type: "invalid_request_error" } }, 400, limitHeaders(usage), request, env);
+        return json({ error: { message: "The Toren free plan only supports JSON API requests.", type: "invalid_request_error" } }, 400, limitHeaders(currentUsage), request, env);
       }
-      const rawBody = await request.text();
-      let payload;
+      const body = await readRequestBody(request, MAX_API_BYTES);
+      if (body.tooLarge) {
+        return json({ error: { message: "API request body is too large.", type: "invalid_request_error" } }, 413, limitHeaders(currentUsage), request, env);
+      }
+      const rawBody = body.text;
       try {
         payload = JSON.parse(rawBody);
       } catch (_) {
-        return json({ error: { message: "Invalid JSON request body.", type: "invalid_request_error" } }, 400, limitHeaders(usage), request, env);
+        return json({ error: { message: "Invalid JSON request body.", type: "invalid_request_error" } }, 400, limitHeaders(currentUsage), request, env);
       }
       const model = payload && typeof payload === "object" && typeof payload.model === "string" ? payload.model.trim() : "";
       if (!model) {
-        return json({ error: { message: "model is required.", type: "invalid_request_error" } }, 400, limitHeaders(usage), request, env);
+        return json({ error: { message: "model is required.", type: "invalid_request_error" } }, 400, limitHeaders(currentUsage), request, env);
       }
       if (!freeModelSet.has(model)) {
         return json({
@@ -1371,10 +1871,22 @@ export default {
             type: "invalid_request_error",
             code: "model_not_free",
           },
-        }, 403, limitHeaders(usage), request, env);
+        }, 403, limitHeaders(currentUsage), request, env);
       }
       upstreamBody = rawBody;
     }
+
+    const reserveTokens = upstreamBody !== undefined ? estimateReservationTokens(payload, upstreamBody) : 0;
+    const reservation = await reserveAccountUsage(env, auth.account.id, reserveTokens);
+    if (!reservation.allowed) {
+      const reason =
+        reservation.limited ||
+        (reservation.usage.hourly.used >= reservation.usage.hourly.limit ? "hourly" : "monthly");
+      return limitError(request, env, reservation.usage, reason);
+    }
+    const usage = reservation.usageBefore;
+    const settle = (tokens) => settleAccountUsage(env, auth.account.id, reservation, tokens).catch(() => {});
+
     const target = upstreamUrl(request.url, upstreamBase);
     const headers = filterRequestHeaders(request.headers);
     headers.set("authorization", "Bearer " + pickKey(keys, request.url));
@@ -1389,6 +1901,7 @@ export default {
         redirect: "follow",
       });
     } catch (error) {
+      await settle(0);
       return json({ error: { message: "Upstream request failed: " + (error && error.message ? error.message : String(error)), type: "upstream_error" } }, 502, limitHeaders(usage), request, env);
     }
 
@@ -1404,12 +1917,23 @@ export default {
 
     const contentType = (response.headers.get("content-type") || "").toLowerCase();
     if (contentType.includes("text/event-stream")) {
+      let settled = false;
       response = trackStreamingTokens(response, async (tokens) => {
-        ctx.waitUntil(addAccountUsage(env, auth.account.id, tokens).catch(() => {}));
+        if (settled) return;
+        settled = true;
+        const settledTokens =
+          tokens === 0 && response.ok && reservation.reserved > 0
+            ? reservation.reserved
+            : tokens;
+        ctx.waitUntil(settle(settledTokens));
       });
     } else {
       const tokens = await countTokensFromJson(response);
-      if (tokens > 0) ctx.waitUntil(addAccountUsage(env, auth.account.id, tokens).catch(() => {}));
+      const settledTokens =
+        tokens === 0 && response.ok && reservation.reserved > 0
+          ? reservation.reserved
+          : tokens;
+      await settle(settledTokens);
     }
 
     return response;

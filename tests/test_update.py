@@ -7,6 +7,7 @@ servers. They never contact GitHub or modify a real Toren installation.
 
 from __future__ import annotations
 
+import base64
 import http.server
 import io
 import json
@@ -43,6 +44,25 @@ RUNTIME_FILES = (
     "toren_tui/__init__.py",
 )
 VERSION_RE = r"^toren \d+\.\d+\.\d+\s*$"
+TEST_SEED = bytes.fromhex("11" * 32)
+TEST_PUBLIC_KEY = toren_update.ed25519_public_key(TEST_SEED).hex()
+
+
+def sign_archive(data: bytes, seed: bytes = TEST_SEED) -> bytes:
+    signature = toren_update.ed25519_sign(
+        seed, toren_update.release_signature_message(data)
+    )
+    return base64.b64encode(signature) + b"\n"
+
+
+def signed_download_patches(archive: bytes) -> tuple[mock._patch, mock._patch, mock._patch]:
+    return (
+        mock.patch.object(toren_update, "RELEASE_PUBLIC_KEY", TEST_PUBLIC_KEY),
+        mock.patch.object(toren_update, "download_asset", return_value=archive),
+        mock.patch.object(
+            toren_update, "download_signature", return_value=sign_archive(archive)
+        ),
+    )
 
 
 def build_archive(entries: dict[str, bytes], prefix: str = "toren/") -> bytes:
@@ -217,13 +237,12 @@ class UpdateTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             bin_dir = Path(tmp) / "bin"
             output = io.StringIO()
+            key_patch, asset_patch, sig_patch = signed_download_patches(archive)
             with mock.patch.object(
                 toren_update,
                 "fetch_release",
                 return_value=("v9.9.9", "https://example.test/toren.tar.gz"),
-            ), mock.patch.object(
-                toren_update, "download_asset", return_value=archive
-            ):
+            ), key_patch, asset_patch, sig_patch:
                 rc = toren_update.update_toren("0.1.0", bin_dir=bin_dir, stream=output)
             self.assertEqual(rc, 0)
             text = output.getvalue()
@@ -257,13 +276,12 @@ class UpdateTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             bin_dir = Path(tmp) / "bin"
             output = io.StringIO()
+            key_patch, asset_patch, sig_patch = signed_download_patches(archive)
             with mock.patch.object(
                 toren_update,
                 "fetch_release",
                 return_value=("v0.1.0", "https://example.test/toren.tar.gz"),
-            ), mock.patch.object(
-                toren_update, "download_asset", return_value=archive
-            ):
+            ), key_patch, asset_patch, sig_patch:
                 rc = toren_update.update_toren(
                     "0.1.0", bin_dir=bin_dir, force=True, stream=output
                 )
@@ -285,9 +303,8 @@ class UpdateTest(unittest.TestCase):
 
     def test_install_release_verifies_runtime_files(self) -> None:
         archive = build_archive({"toren": b"#!/usr/bin/env python3\n"})
-        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(
-            toren_update, "download_asset", return_value=archive
-        ):
+        key_patch, asset_patch, sig_patch = signed_download_patches(archive)
+        with tempfile.TemporaryDirectory() as tmp, key_patch, asset_patch, sig_patch:
             bin_dir = Path(tmp) / "bin"
             with self.assertRaisesRegex(toren_update.UpdateError, "missing core.py"):
                 toren_update.install_release(
@@ -300,14 +317,172 @@ class UpdateTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             bin_dir = Path(tmp) / "bin"
             output = io.StringIO()
+            key_patch, asset_patch, sig_patch = signed_download_patches(archive)
             with mock.patch.object(
                 toren_update,
                 "fetch_release",
                 return_value=("v9.9.9", "https://example.test/toren.tar.gz"),
-            ), mock.patch.object(
-                toren_update, "download_asset", return_value=archive
-            ):
+            ), key_patch, asset_patch, sig_patch:
                 rc = toren_update.update_toren("0.1.0", bin_dir=bin_dir, stream=output)
+            self.assertEqual(rc, 1)
+            self.assertIn("Update failed", output.getvalue())
+            self.assertFalse(bin_dir.exists())
+
+
+class ReleaseSignatureTest(unittest.TestCase):
+    def test_ed25519_sign_and_verify_rejects_tampering(self) -> None:
+        message = b"toren-release-test"
+        signature = toren_update.ed25519_sign(TEST_SEED, message)
+        public_key = toren_update.ed25519_public_key(TEST_SEED)
+        self.assertTrue(toren_update.ed25519_verify(public_key, message, signature))
+        self.assertFalse(
+            toren_update.ed25519_verify(public_key, message + b"!", signature)
+        )
+        tampered = bytearray(signature)
+        tampered[-1] ^= 1
+        self.assertFalse(
+            toren_update.ed25519_verify(public_key, message, bytes(tampered))
+        )
+        other_key = toren_update.ed25519_public_key(bytes.fromhex("22" * 32))
+        self.assertFalse(toren_update.ed25519_verify(other_key, message, signature))
+
+    def test_pinned_release_key_is_configured(self) -> None:
+        key = str(toren_update.RELEASE_PUBLIC_KEY).strip()
+        self.assertEqual(len(key), 64)
+        bytes.fromhex(key)
+        self.assertNotEqual(set(key), {"0"})
+
+    def test_signature_url_is_derived_from_asset_url(self) -> None:
+        self.assertEqual(
+            toren_update.signature_url_for("https://example.test/toren.tar.gz"),
+            "https://example.test/toren.tar.gz.sig",
+        )
+
+    def test_install_release_rejects_invalid_signature(self) -> None:
+        archive = build_archive(runtime_entries())
+        key_patch, asset_patch, _sig_patch = signed_download_patches(archive)
+        with tempfile.TemporaryDirectory() as tmp, key_patch, asset_patch, mock.patch.object(
+            toren_update, "download_signature", return_value=b"not-a-signature"
+        ):
+            bin_dir = Path(tmp) / "bin"
+            with self.assertRaisesRegex(
+                toren_update.UpdateError, "signature"
+            ):
+                toren_update.install_release(
+                    "https://example.test/toren.tar.gz", bin_dir=bin_dir
+                )
+            self.assertFalse(bin_dir.exists())
+
+    def test_install_release_rejects_wrong_signing_identity(self) -> None:
+        archive = build_archive(runtime_entries())
+        wrong_signature = sign_archive(archive, seed=bytes.fromhex("22" * 32))
+        key_patch, asset_patch = (
+            mock.patch.object(toren_update, "RELEASE_PUBLIC_KEY", TEST_PUBLIC_KEY),
+            mock.patch.object(toren_update, "download_asset", return_value=archive),
+        )
+        with tempfile.TemporaryDirectory() as tmp, key_patch, asset_patch, mock.patch.object(
+            toren_update, "download_signature", return_value=wrong_signature
+        ):
+            bin_dir = Path(tmp) / "bin"
+            with self.assertRaisesRegex(
+                toren_update.UpdateError, "signature verification failed"
+            ):
+                toren_update.install_release(
+                    "https://example.test/toren.tar.gz", bin_dir=bin_dir
+                )
+            self.assertFalse(bin_dir.exists())
+
+    def test_install_release_rejects_modified_archive(self) -> None:
+        archive = build_archive(runtime_entries())
+        original_signature = sign_archive(archive)
+        modified = build_archive(
+            {**runtime_entries(), "toren_app.py": b"# modified\n"}
+        )
+        key_patch, asset_patch = (
+            mock.patch.object(toren_update, "RELEASE_PUBLIC_KEY", TEST_PUBLIC_KEY),
+            mock.patch.object(toren_update, "download_asset", return_value=modified),
+        )
+        with tempfile.TemporaryDirectory() as tmp, key_patch, asset_patch, mock.patch.object(
+            toren_update, "download_signature", return_value=original_signature
+        ):
+            bin_dir = Path(tmp) / "bin"
+            with self.assertRaisesRegex(
+                toren_update.UpdateError, "signature verification failed"
+            ):
+                toren_update.install_release(
+                    "https://example.test/toren.tar.gz", bin_dir=bin_dir
+                )
+            self.assertFalse(bin_dir.exists())
+
+    def test_release_metadata_and_downloads_require_https(self) -> None:
+        with mock.patch.object(
+            toren_update.urllib.request, "urlopen"
+        ) as urlopen:
+            with self.assertRaisesRegex(toren_update.UpdateError, "HTTPS"):
+                toren_update.fetch_release("http://example.test/latest")
+            urlopen.assert_not_called()
+        with self.assertRaisesRegex(toren_update.UpdateError, "HTTPS"):
+            toren_update.download_asset("http://example.test/toren.tar.gz")
+        with self.assertRaisesRegex(toren_update.UpdateError, "HTTPS"):
+            toren_update.download_signature(
+                "http://example.test/toren.tar.gz.sig"
+            )
+
+    def test_release_downloads_reject_redirect_to_http(self) -> None:
+        response = mock.MagicMock()
+        response.geturl.return_value = "http://example.test/toren.tar.gz"
+        response.__enter__.return_value = response
+        with mock.patch.object(
+            toren_update.urllib.request, "urlopen", return_value=response
+        ):
+            with self.assertRaisesRegex(toren_update.UpdateError, "HTTPS"):
+                toren_update.download_asset("https://example.test/toren.tar.gz")
+        metadata = mock.MagicMock()
+        metadata.geturl.return_value = "http://example.test/latest"
+        metadata.__enter__.return_value = metadata
+        with mock.patch.object(
+            toren_update.urllib.request, "urlopen", return_value=metadata
+        ):
+            with self.assertRaisesRegex(toren_update.UpdateError, "HTTPS"):
+                toren_update.fetch_release("https://example.test/latest")
+
+    def test_signature_download_enforces_size_limit(self) -> None:
+        response = mock.MagicMock()
+        response.read.return_value = b"x" * (toren_update.MAX_SIGNATURE_BYTES + 1)
+        response.__enter__.return_value = response
+        with mock.patch.object(
+            toren_update.urllib.request, "urlopen", return_value=response
+        ):
+            with self.assertRaisesRegex(toren_update.UpdateError, "too large"):
+                toren_update.download_signature(
+                    "https://example.test/toren.tar.gz.sig"
+                )
+
+    def test_update_fails_cleanly_when_signature_is_missing(self) -> None:
+        archive = build_archive(runtime_entries())
+        output = io.StringIO()
+        with tempfile.TemporaryDirectory() as tmp:
+            bin_dir = Path(tmp) / "bin"
+            key_patch, asset_patch = (
+                mock.patch.object(toren_update, "RELEASE_PUBLIC_KEY", TEST_PUBLIC_KEY),
+                mock.patch.object(
+                    toren_update, "download_asset", return_value=archive
+                ),
+            )
+            with mock.patch.object(
+                toren_update,
+                "fetch_release",
+                return_value=("v9.9.9", "https://example.test/toren.tar.gz"),
+            ), key_patch, asset_patch, mock.patch.object(
+                toren_update,
+                "download_signature",
+                side_effect=toren_update.UpdateError(
+                    "could not download the release signature (HTTP 404)"
+                ),
+            ):
+                rc = toren_update.update_toren(
+                    "0.1.0", bin_dir=bin_dir, stream=output
+                )
             self.assertEqual(rc, 1)
             self.assertIn("Update failed", output.getvalue())
             self.assertFalse(bin_dir.exists())
@@ -360,21 +535,34 @@ class InstallScriptTest(unittest.TestCase):
             self.assertEqual(version.returncode, 0, version.stderr)
             self.assertRegex(version.stdout, VERSION_RE)
 
-    def test_piped_install_downloads_latest_release(self) -> None:
-        archive = build_archive(runtime_entries())
+    def _run_piped_install(
+        self,
+        archive: bytes,
+        signature: bytes | None = None,
+        *,
+        public_key: str = TEST_PUBLIC_KEY,
+        release_path: str = "/toren.tar.gz",
+        sig_path: str = "/toren.tar.gz.sig",
+        include_signature: bool = True,
+    ) -> tuple[subprocess.CompletedProcess[str], list[str], tempfile.TemporaryDirectory[str]]:
         requests: list[str] = []
+        if signature is None:
+            signature = sign_archive(archive)
 
         class Handler(http.server.BaseHTTPRequestHandler):
             def do_GET(self) -> None:
                 requests.append(self.path)
-                if self.path != "/toren.tar.gz":
+                if self.path == release_path:
+                    body = archive
+                elif include_signature and self.path == sig_path:
+                    body = signature
+                else:
                     self.send_error(404)
                     return
                 self.send_response(200)
-                self.send_header("Content-Type", "application/gzip")
-                self.send_header("Content-Length", str(len(archive)))
+                self.send_header("Content-Length", str(len(body)))
                 self.end_headers()
-                self.wfile.write(archive)
+                self.wfile.write(body)
 
             def log_message(self, *args) -> None:
                 pass
@@ -382,33 +570,160 @@ class InstallScriptTest(unittest.TestCase):
         server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
         thread = threading.Thread(target=server.serve_forever, daemon=True)
         thread.start()
+        tmp = tempfile.TemporaryDirectory()
         try:
-            with tempfile.TemporaryDirectory() as tmp:
-                bin_dir = Path(tmp) / "bin"
-                env = os.environ.copy()
-                env["TOREN_BIN_DIR"] = str(bin_dir)
-                base = f"http://127.0.0.1:{server.server_address[1]}"
-                env["TOREN_RELEASE_URL"] = base + "/toren.tar.gz"
-                script = (ROOT / "install.sh").read_text(encoding="utf-8")
-                result = subprocess.run(
-                    ["bash"],
-                    input=script,
-                    cwd=tmp,
-                    env=env,
-                    capture_output=True,
-                    text=True,
-                    timeout=60,
-                )
-                self.assertEqual(result.returncode, 0, result.stderr)
-                self.assertIn("/toren.tar.gz", requests)
-                self.assertIn("Downloading the latest Toren release", result.stdout)
-                version = run_installed(bin_dir, "--version")
-                self.assertEqual(version.returncode, 0, version.stderr)
-                self.assertRegex(version.stdout, VERSION_RE)
+            bin_dir = Path(tmp.name) / "bin"
+            env = os.environ.copy()
+            env["TOREN_BIN_DIR"] = str(bin_dir)
+            env["TOREN_RELEASE_PUBLIC_KEY"] = public_key
+            base = f"http://127.0.0.1:{server.server_address[1]}"
+            env["TOREN_RELEASE_URL"] = base + release_path
+            script = (ROOT / "install.sh").read_text(encoding="utf-8")
+            result = subprocess.run(
+                ["bash"],
+                input=script,
+                cwd=tmp.name,
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=60,
+            )
         finally:
             server.shutdown()
             server.server_close()
             thread.join(timeout=2)
+        return result, requests, tmp
+
+    def test_windows_installer_embeds_working_signature_check(self) -> None:
+        script = (ROOT / "install.ps1").read_text(encoding="utf-8")
+        marker = "$Verifier = @'\n"
+        start = script.index(marker) + len(marker)
+        end = script.index("\n'@", start)
+        verifier = script[start:end] + "\n"
+        self.assertLess(
+            script.index("Downloading release signature"),
+            script.index("Expand-Archive"),
+        )
+        self.assertIn("$AssetUrl + \".sig\"", script)
+        self.assertIn("if ($LASTEXITCODE -ne 0)", script)
+        archive = build_archive(runtime_entries())
+        with tempfile.TemporaryDirectory() as tmp:
+            verifier_path = Path(tmp) / "verify_release.py"
+            verifier_path.write_text(verifier, encoding="utf-8")
+            archive_path = Path(tmp) / "toren.zip"
+            archive_path.write_bytes(archive)
+            signature_path = Path(tmp) / "toren.zip.sig"
+            signature_path.write_bytes(sign_archive(archive))
+            ok = subprocess.run(
+                [
+                    sys.executable,
+                    str(verifier_path),
+                    str(archive_path),
+                    str(signature_path),
+                    TEST_PUBLIC_KEY,
+                ],
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+            self.assertEqual(ok.returncode, 0, ok.stderr)
+            archive_path.write_bytes(archive + b"tampered")
+            bad = subprocess.run(
+                [
+                    sys.executable,
+                    str(verifier_path),
+                    str(archive_path),
+                    str(signature_path),
+                    TEST_PUBLIC_KEY,
+                ],
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+            self.assertNotEqual(bad.returncode, 0)
+            self.assertIn("signature verification failed", bad.stderr)
+
+    def test_piped_install_downloads_latest_release(self) -> None:
+        archive = build_archive(runtime_entries())
+        result, requests, tmp = self._run_piped_install(archive)
+        with tmp:
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn("/toren.tar.gz", requests)
+            self.assertIn("/toren.tar.gz.sig", requests)
+            self.assertIn("Downloading the latest Toren release", result.stdout)
+            bin_dir = Path(tmp.name) / "bin"
+            version = run_installed(bin_dir, "--version")
+            self.assertEqual(version.returncode, 0, version.stderr)
+            self.assertRegex(version.stdout, VERSION_RE)
+
+    def test_piped_install_rejects_modified_archive(self) -> None:
+        archive = build_archive(runtime_entries())
+        stale_signature = sign_archive(build_archive({"toren": b"old"}))
+        result, _requests, tmp = self._run_piped_install(
+            archive, stale_signature
+        )
+        with tmp:
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("signature verification failed", result.stderr)
+            self.assertFalse((Path(tmp.name) / "bin").exists())
+
+    def test_piped_install_rejects_wrong_signing_identity(self) -> None:
+        archive = build_archive(runtime_entries())
+        other_seed = bytes.fromhex("22" * 32)
+        result, _requests, tmp = self._run_piped_install(
+            archive, sign_archive(archive, seed=other_seed)
+        )
+        with tmp:
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("signature verification failed", result.stderr)
+            self.assertFalse((Path(tmp.name) / "bin").exists())
+
+    def test_piped_install_rejects_missing_signature(self) -> None:
+        archive = build_archive(runtime_entries())
+        result, requests, tmp = self._run_piped_install(
+            archive, include_signature=False
+        )
+        with tmp:
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("could not download the release signature", result.stderr)
+            self.assertIn("/toren.tar.gz.sig", requests)
+            self.assertFalse((Path(tmp.name) / "bin").exists())
+
+    def test_piped_install_rejects_non_loopback_http(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            env = os.environ.copy()
+            env["TOREN_BIN_DIR"] = str(Path(tmp_dir) / "bin")
+            env["TOREN_RELEASE_URL"] = "http://example.test/toren.tar.gz"
+            script = (ROOT / "install.sh").read_text(encoding="utf-8")
+            result = subprocess.run(
+                ["bash"],
+                input=script,
+                cwd=tmp_dir,
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=60,
+            )
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("must use HTTPS", result.stderr)
+            self.assertFalse((Path(tmp_dir) / "bin").exists())
+
+    def test_piped_install_allows_loopback_http(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            env = os.environ.copy()
+            env["TOREN_BIN_DIR"] = str(Path(tmp_dir) / "bin")
+            env["TOREN_RELEASE_URL"] = "http://[::1]:9/toren.tar.gz"
+            script = (ROOT / "install.sh").read_text(encoding="utf-8")
+            result = subprocess.run(
+                ["bash"],
+                input=script,
+                cwd=tmp_dir,
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+            self.assertNotIn("must use HTTPS", result.stderr)
 
     def test_piped_install_rejects_unsafe_archive(self) -> None:
         self._assert_piped_install_rejects(
@@ -425,44 +740,11 @@ class InstallScriptTest(unittest.TestCase):
         self._assert_piped_install_rejects(buffer.getvalue())
 
     def _assert_piped_install_rejects(self, archive: bytes) -> None:
-        class Handler(http.server.BaseHTTPRequestHandler):
-            def do_GET(self) -> None:
-                self.send_response(200)
-                self.send_header("Content-Length", str(len(archive)))
-                self.end_headers()
-                self.wfile.write(archive)
-
-            def log_message(self, *args) -> None:
-                pass
-
-        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
-        thread = threading.Thread(target=server.serve_forever, daemon=True)
-        thread.start()
-        try:
-            with tempfile.TemporaryDirectory() as tmp:
-                bin_dir = Path(tmp) / "bin"
-                env = os.environ.copy()
-                env["TOREN_BIN_DIR"] = str(bin_dir)
-                env["TOREN_RELEASE_URL"] = (
-                    f"http://127.0.0.1:{server.server_address[1]}/toren.tar.gz"
-                )
-                script = (ROOT / "install.sh").read_text(encoding="utf-8")
-                result = subprocess.run(
-                    ["bash"],
-                    input=script,
-                    cwd=tmp,
-                    env=env,
-                    capture_output=True,
-                    text=True,
-                    timeout=60,
-                )
-                self.assertNotEqual(result.returncode, 0)
-                self.assertIn("unsafe archive entry", result.stderr)
-                self.assertFalse(bin_dir.exists())
-        finally:
-            server.shutdown()
-            server.server_close()
-            thread.join(timeout=2)
+        result, _requests, tmp = self._run_piped_install(archive)
+        with tmp:
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("unsafe archive entry", result.stderr)
+            self.assertFalse((Path(tmp.name) / "bin").exists())
 
 
 if __name__ == "__main__":

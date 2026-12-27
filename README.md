@@ -21,11 +21,13 @@ Install the latest release:
 curl -fsSL https://github.com/wigmastrrrrrrrrjr/toren/releases/latest/download/install.sh | bash
 ```
 
-The installer downloads `toren.tar.gz` from the latest GitHub release and copies the runtime files into `~/.local/bin`. If that directory is not on your `PATH`:
+The installer downloads `toren.tar.gz` and its detached signature `toren.tar.gz.sig` from the latest GitHub release, verifies the Ed25519 signature against the pinned release public key in `install.sh`, and then copies the runtime files into `~/.local/bin`. It refuses to extract an archive whose signature is missing or invalid. Release downloads must use HTTPS. If `~/.local/bin` is not on your `PATH`:
 
 ```bash
 export PATH="$HOME/.local/bin:$PATH"
 ```
+
+The Windows PowerShell installer (`install.ps1`) verifies `toren.zip.sig` the same way before extracting the archive. It requires Python to be available on `PATH`.
 
 Start Toren:
 
@@ -67,7 +69,22 @@ toren update --bin-dir DIR
 
 Use `toren --version` to see the installed version.
 
-Normal interactive starts also auto-update. When the startup update check finds a newer release, Toren downloads, verifies, and installs it, then restarts into the updated CLI before opening the TUI. The manual `toren update` command remains available. Updates never install from untrusted URLs, and failures do not block startup.
+Normal interactive starts also auto-update. When the startup update check finds a newer release, Toren downloads, verifies, and installs it, then restarts into the updated CLI before opening the TUI. The manual `toren update` command remains available. Failures do not block startup.
+
+Release verification:
+
+- Release metadata, archives, and detached signatures must use HTTPS. Plain HTTP is rejected by the updater and installers, except for loopback addresses used in tests.
+- Every release archive has a detached `toren.tar.gz.sig` (and `toren.zip.sig` for Windows). The signature is Ed25519 over `toren-release-sha256-v1:<sha256 of archive>`.
+- `toren_update.py`, `install.sh`, and `install.ps1` verify the signature against this pinned public key before extraction:
+
+```text
+7c568a969cf5d07e3a6c09a71f1b7eb748aa1ef6d588e30412a17ab29f2512ef
+```
+
+- The signing private key is kept offline and is never stored in this repository or in CI. `scripts/sign_release.py` signs release assets with the offline key and refuses to sign with a key that does not match the pinned public key.
+- A checksum published alongside the archive is not treated as a trust root. Consumers must verify the signature against the pinned key.
+
+Users upgrading from v2.0.3 or earlier receive the first signed release through the old updater, which did not verify signatures. After that upgrade, all later update checks use the signed verification flow. To verify immediately, reinstall from the release using the new `install.sh` or check the archive signature manually.
 
 ## Toren AI account
 
@@ -141,6 +158,22 @@ read -rsp "Puter token: " TOREN_TOKEN; echo
 printf '%s\n' "$TOREN_TOKEN" > ~/.config/puter/token
 chmod 600 ~/.config/puter/token
 unset TOREN_TOKEN
+```
+
+### Local proxy security
+
+`puter-proxy` is a localhost-only bridge to Puter. It is not a public API.
+
+- It binds to `127.0.0.1` only and rejects `Host` headers that are not a loopback address for the configured port.
+- Every sensitive route requires the local proxy token. The CLI creates and reads `~/.config/puter/proxy-token` (mode `0600`) automatically and sends it in `X-Puter-Proxy-Token`. You can override the token with `PUTER_PROXY_API_KEY` or choose another token file with `PUTER_PROXY_TOKEN_FILE`. `GET /health` stays public for local liveness checks.
+- Browser `Origin` headers are rejected unless the origin is explicitly listed in `PUTER_PROXY_ALLOWED_ORIGINS` (comma-separated exact origins such as `http://localhost:3000`). Wildcards and `null` origins are ignored. When an allowed origin is used, the proxy returns a matching `Access-Control-Allow-Origin` header instead of a wildcard.
+- Request bodies are read as a stream with a default 2 MiB limit (`PUTER_PROXY_MAX_BODY_BYTES`), which returns `413` on excess. A concurrency cap (`PUTER_PROXY_MAX_CONCURRENCY`, default 4) returns `429` with `Retry-After`, and upstream requests time out after 120 seconds by default (`PUTER_PROXY_REQUEST_TIMEOUT_MS`), returning `504`.
+
+If you call `puter-proxy` directly from a script, include the token from `~/.config/puter/proxy-token`:
+
+```bash
+curl http://127.0.0.1:8788/v1/models \
+  -H "X-Puter-Proxy-Token: $(cat ~/.config/puter/proxy-token)"
 ```
 
 ## Run
@@ -234,6 +267,17 @@ Keys:
 | `shift+home` / `shift+end` | Jump to top / bottom |
 | Mouse wheel / click | Scroll / toggle blocks |
 
+## Tessera UI, viewer, themes, and exports
+
+Toren v2 ships a dependency-free terminal UI engine (`tessera`) and workspace tools:
+
+- `toren theme [list|set|current] [name]` selects a TUI theme and saves it in config.
+- `toren view FILE|URL|-` renders HTML and CSS in the terminal. Use `--ansi` for styled output, `--dump` for plain text, and `--width`, `--height`, or `--theme` to control layout. It supports local files, HTTP(S) URLs, stdin (`-`), or raw HTML.
+- `toren dashboard` renders a workspace dashboard. Use `--dump` or `--ansi` for non-interactive output.
+- `toren export [session] [--format md|json|html] [--output FILE]` exports a saved session. Inside Toren, `/export`, `/undo`, and `/checkpoints` provide the same workflow.
+- File-mutating tools (`write_file`, `edit_file`, `multi_edit`, `delete_path`, `move_path`, and `apply_patch`) snapshot previous contents before changing files. `toren checkpoints` lists recent snapshots and `toren undo [n]` restores them. Checkpoints are stored under `~/.config/toren/checkpoints` with mode `0600` JSON files and are consumed as they are restored.
+- `toren plugins` lists loaded plugins and pending project plugin approvals; see [Plugins](#plugins).
+
 ## Commands
 
 | Command | Description |
@@ -255,7 +299,30 @@ Keys:
 | `/signout` | Sign out of Toren AI |
 | `/login` | Sign in with Puter |
 | `/telemetry [on\|off\|status]` | Toggle opt-in bug-help telemetry |
+| `/theme [name]` | Switch or list Tessera TUI themes |
+| `/view [file\|url]` | Open the HTML/CSS viewer or dashboard |
+| `/dashboard` | Show the workspace dashboard |
+| `/export [md\|json\|html]` | Export the current session |
+| `/undo [n]` | Restore files from the latest checkpoint |
+| `/checkpoints` | List file checkpoints |
+| `/plugins` | List loaded plugins and pending approvals |
 | `/exit` | Quit |
+
+## Plugins
+
+Plugins are Python files that define `register(api)`. They can register tools, slash commands, themes, and event handlers. Plugins are arbitrary code and run in-process with your user's permissions, so only install plugins you trust.
+
+- User plugins live in `~/.config/toren/plugins` (or `TOREN_PLUGINS_DIR`) and are loaded automatically as trusted code you installed.
+- Project-local plugins in `.toren/plugins` are not loaded automatically. A repository cannot run Python just because you started Toren inside it.
+- For each pending project plugin, Toren shows the resolved absolute path and its SHA-256 digest. Review the file, then approve that exact content:
+
+```bash
+toren plugins
+toren plugins approve /path/to/project/.toren/plugins/example.py
+toren plugins revoke /path/to/project/.toren/plugins/example.py
+```
+
+Interactively, `toren plugins approve` asks for confirmation before saving the approval. In scripts, pass `--yes` after reviewing the file and hash. Approvals are stored in `~/.config/toren/plugin-trust.json` (mode `0600`, override with `TOREN_PLUGIN_TRUST_FILE`) and are tied to the resolved path and SHA-256 of the plugin file. If the plugin content changes, the old approval is invalid and the plugin becomes pending again. Symlinks that escape the project plugin directory are ignored.
 
 ## Telemetry
 
@@ -267,7 +334,16 @@ toren telemetry status
 toren telemetry off
 ```
 
-When enabled, Toren sends detailed CLI events (commands, tools, sessions, model and provider changes, errors, and TUI activity) to the worker endpoint `/telementry/bughelp`. Secret-like fields and API keys are redacted before sending, and oversized events are replaced with SHA-256 previews. The worker stores telemetry records encrypted with AES-GCM and deletes them after 30 days. Turn telemetry off at any time with `toren telemetry off`. See the [Terms of Service](https://toren-ai.csomeone301.workers.dev/tos) for details.
+When enabled, Toren sends CLI events (commands, tools, sessions, model and provider changes, errors, and TUI activity) to the worker endpoint `/telementry/bughelp`. Secret-like fields and API keys are redacted before sending, and oversized events are replaced with SHA-256 previews. The client does not send file contents by default.
+
+When telemetry is enabled, Toren creates a random per-installation identifier at `~/.config/toren/install-id` (mode `0600`, override with `TOREN_INSTALL_ID_FILE`). The identifier is sent with telemetry requests and is used only for abuse limiting. Deleting the file resets it; disabling telemetry stops sending.
+
+The worker applies additional protections:
+
+- Payloads are limited to 1 MiB and 200 events per request, with bounded nesting depth, string length, key count, and array length. Unexpected fields are discarded and client metadata is checked against an allowlist.
+- Requests are rate limited per IP (120 per hour) and per installation identifier when present (60 per hour).
+- Records are encrypted at rest and expire after 30 days by default; the server also caps stored telemetry records (2000 by default) and trims the oldest records.
+- Turn telemetry off at any time with `toren telemetry off`. See the [Terms of Service](https://toren-ai.csomeone301.workers.dev/tos) for details.
 
 ## Toren AI API
 
@@ -288,7 +364,36 @@ Requests to `/v1/*` require a Toren AI account session token in `Authorization: 
 
 The free plan includes 100 million tokens per month and 10 million tokens per hour per account. Paid models are rejected with `403 model_not_free`.
 
+Quota checks are transactional. Before forwarding a request, the worker reserves the request's token estimate atomically and rejects the whole request if the reservation would exceed the hourly or monthly limit. After completion it settles the reservation to the actual upstream usage, and releases the reservation when the upstream request fails. Concurrent requests for one account cannot all pass the limit check against the same stale counter.
+
+Authentication and signup abuse controls are enabled by default:
+
+- `POST /auth/signup` allows 10 attempts per IP per 10 minutes.
+- `POST /auth/signin` allows 20 attempts per IP per 10 minutes.
+- Repeated failed sign-ins for one normalized email are limited to 10 per 15 minutes per account, while invalid credentials return a generic `Invalid email or password.` response.
+- Bot protection with Cloudflare Turnstile can be enabled by setting the `TURNSTILE_SECRET` secret (and passing `turnstile_token` in the signup request). The worker verifies the token with Turnstile before creating the account.
+
 By using the API you accept the Toren Terms of Service.
+
+## Security notes and migration
+
+### Upgrading to v2.1.0
+
+- Project-local plugins are no longer executed automatically. Run `toren plugins` to see pending plugin paths and SHA-256 digests, then approve the ones you trust with `toren plugins approve <path>`. User plugins in `~/.config/toren/plugins` remain trusted.
+- Direct clients of the local `puter-proxy` must send the local proxy token in `X-Puter-Proxy-Token` or `Authorization: Bearer`. The Toren CLI and `toren login` already read and create `~/.config/puter/proxy-token`, so normal CLI use needs no change. Browser `Origin` requests are denied by default and allowed only through `PUTER_PROXY_ALLOWED_ORIGINS`.
+- Release updates require a valid `toren.tar.gz.sig` signed by the pinned release key, and release URLs must use HTTPS. The first update from v2.0.3 or earlier is performed by the older updater; after that, signed verification is enforced.
+- The Toren AI worker now requires the `ACCOUNTS` Durable Object binding declared in `worker/wrangler.toml`. Deploy the worker with `wrangler deploy` (which applies migration `v1`) before relying on the new auth, quota, or telemetry protections. Without the binding, account, API, and telemetry routes fail closed with `503` instead of falling back to non-atomic KV counters. Existing accounts, sessions, email indexes, and telemetry records remain readable; legacy KV usage and rate-limit keys are ignored.
+- Telemetry remains opt-in. When enabled, the client creates a local per-installation ID and the worker enforces payload limits, rate limits, retention, and storage caps. See [Telemetry](#telemetry) and `worker/README.md` for operator settings.
+
+### Release signing
+
+Release archives are signed offline with Ed25519. The public key pinned in `toren_update.py`, `install.sh`, and `install.ps1` is:
+
+```text
+7c568a969cf5d07e3a6c09a71f1b7eb748aa1ef6d588e30412a17ab29f2512ef
+```
+
+`scripts/sign_release.py <archive>` writes `<archive>.sig` and refuses to sign if the offline key does not match that pinned key. The private key must stay out of the repository and CI; store it offline with mode `0600`. Release tags and publishing should be protected by repository rules and least-privilege GitHub permissions, and every release should be published with both the archive and its `.sig`.
 
 ## Config
 
@@ -296,6 +401,7 @@ Local config is stored in `~/.config/toren/config.json` (mode `0600`). It can co
 
 - `proxy`: API base URL
 - `model`: default model
+- `theme`: Tessera theme name
 - `api_key`: endpoint bearer token for custom providers
 - `providers`: saved provider entries
 - `telemetry`: `true` or `false` (off by default)
@@ -315,10 +421,21 @@ Environment variables:
 | `TOREN_AI_URL` | Toren AI worker root URL |
 | `TOREN_AI_TOKEN` | Toren AI session token for this process only |
 | `TOREN_TELEMETRY_URL` | Override the telemetry endpoint |
+| `TOREN_INSTALL_ID_FILE` | Per-install telemetry identifier path |
+| `TOREN_PLUGINS_DIR` | User plugin directory (trusted) |
+| `TOREN_PLUGIN_TRUST_FILE` | Project plugin approval store path |
+| `TOREN_CHECKPOINTS_DIR` | File checkpoint directory |
 | `TOREN_NO_UPDATE_CHECK` | Set to `1` to skip the startup update check |
 | `TOREN_NO_AUTO_UPDATE` | Set to `1` to check for updates without installing |
 | `TOREN_CHECK_UPDATES` | Set to `1` to run the update check in plain mode |
+| `TOREN_RELEASE_PUBLIC_KEY` | Override the pinned release key for tests or self-hosted releases |
 | `PUTER_TOKEN_FILE` | Puter token path for local proxy login |
+| `PUTER_PROXY_API_KEY` | Local proxy token override |
+| `PUTER_PROXY_TOKEN_FILE` | Local proxy token file path |
+| `PUTER_PROXY_ALLOWED_ORIGINS` | Comma-separated exact browser origins allowed by the local proxy |
+| `PUTER_PROXY_MAX_BODY_BYTES` | Local proxy request body limit (default 2097152) |
+| `PUTER_PROXY_MAX_CONCURRENCY` | Local proxy concurrent request cap (default 4) |
+| `PUTER_PROXY_REQUEST_TIMEOUT_MS` | Local proxy upstream timeout (default 120000) |
 
 ## Development
 

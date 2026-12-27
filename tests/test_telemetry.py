@@ -81,6 +81,28 @@ class TelemetryConfigTest(unittest.TestCase):
         self.assertTrue(toren_telemetry.is_enabled(cfg={"telemetry": True}))
         self.assertFalse(toren_telemetry.is_enabled(cfg={"telemetry": "on"}))
 
+    def test_install_id_is_stable_private_and_env_safe(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "config" / "install-id"
+            old = {key: os.environ.pop(key, None) for key in ("TOREN_TELEMETRY_INSTALL_ID", "TOREN_INSTALL_ID")}
+            try:
+                first = toren_telemetry.load_or_create_install_id(str(path))
+                self.assertRegex(first, r"^inst_[0-9a-f]{32}$")
+                self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o600)
+                self.assertEqual(toren_telemetry.load_or_create_install_id(str(path)), first)
+                os.environ["TOREN_TELEMETRY_INSTALL_ID"] = "test-install-id"
+                self.assertEqual(
+                    toren_telemetry.load_or_create_install_id(str(path)),
+                    "test-install-id",
+                )
+                os.environ["TOREN_TELEMETRY_INSTALL_ID"] = "bad value with spaces"
+                self.assertEqual(toren_telemetry.load_or_create_install_id(str(path)), first)
+            finally:
+                for key, value in old.items():
+                    os.environ.pop(key, None)
+                    if value is not None:
+                        os.environ[key] = value
+
 
 class RedactionTest(unittest.TestCase):
     def test_redacts_secrets_but_keeps_token_counts(self) -> None:
@@ -157,6 +179,7 @@ class TelemetryClientTest(unittest.TestCase):
             context={"version": "test", "argv": ["--api-key", "<redacted>"]},
             enabled=True,
             version="test",
+            install_id="test-install-id",
         )
         client.enable()
         try:
@@ -174,6 +197,13 @@ class TelemetryClientTest(unittest.TestCase):
         self.assertEqual(request["path"], "/telementry/bughelp")
         payload = request["body"]
         self.assertEqual(payload["schema"], toren_telemetry.SCHEMA)
+        self.assertEqual(payload["install_id"], "test-install-id")
+        self.assertEqual(
+            {k.lower(): v for k, v in request["headers"].items()}.get(
+                "x-toren-install-id"
+            ),
+            "test-install-id",
+        )
         self.assertEqual(payload["client"]["version"], "test")
         events = payload["events"]
         self.assertEqual(len(events), 1)
@@ -181,6 +211,43 @@ class TelemetryClientTest(unittest.TestCase):
         self.assertEqual(events[0]["data"]["api_key"], "<redacted>")
         self.assertNotIn("fake-token-123456", events[0]["data"]["message"])
         self.assertEqual(events[0]["data"]["usage"]["total_tokens"], 7)
+
+    def test_configure_creates_install_id_when_enabled(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "install-id"
+            old_client = toren_telemetry._CLIENT
+            old_env = {
+                key: os.environ.get(key)
+                for key in (
+                    "TOREN_INSTALL_ID_FILE",
+                    "TOREN_TELEMETRY_INSTALL_ID",
+                    "TOREN_INSTALL_ID",
+                )
+            }
+            try:
+                toren_telemetry._CLIENT = None
+                for key in ("TOREN_TELEMETRY_INSTALL_ID", "TOREN_INSTALL_ID"):
+                    os.environ.pop(key, None)
+                os.environ["TOREN_INSTALL_ID_FILE"] = str(path)
+                client = toren_telemetry.configure(
+                    enabled=False,
+                    url=f"http://127.0.0.1:{self.server.server_port}/telementry/bughelp",
+                    version="test",
+                )
+                self.assertFalse(path.exists())
+                self.assertEqual(client.install_id, "")
+                client = toren_telemetry.configure(enabled=True, version="test")
+                self.assertTrue(path.exists())
+                saved = path.read_text(encoding="utf-8").strip()
+                self.assertEqual(client.install_id, saved)
+                self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o600)
+                client.close()
+            finally:
+                toren_telemetry._CLIENT = old_client
+                for key, value in old_env.items():
+                    os.environ.pop(key, None)
+                    if value is not None:
+                        os.environ[key] = value
 
     def test_disable_drops_queued_events(self) -> None:
         client = toren_telemetry.TelemetryClient(
@@ -201,7 +268,9 @@ class TelemetryCliTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             config = Path(tmp) / "config.json"
             env = dict(os.environ)
+            env["HOME"] = tmp
             env["TOREN_CONFIG"] = str(config)
+            env["TOREN_INSTALL_ID_FILE"] = str(Path(tmp) / "install-id")
             env["TOREN_PLAIN"] = "1"
             for action in ("status", "on", "status", "off", "status"):
                 result = subprocess.run(

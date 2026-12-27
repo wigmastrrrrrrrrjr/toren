@@ -19,6 +19,7 @@ import os
 import platform
 import queue
 import re
+import secrets
 import sys
 import threading
 import time
@@ -139,6 +140,57 @@ def set_enabled(
 def resolve_url() -> str:
     """Return the telemetry endpoint, allowing a test or self-host override."""
     return str(os.environ.get("TOREN_TELEMETRY_URL") or DEFAULT_TELEMETRY_URL).strip()
+
+
+def resolve_install_id_path() -> str:
+    """Return the per-install telemetry identifier path."""
+    configured = os.environ.get("TOREN_INSTALL_ID_FILE")
+    if configured:
+        return os.path.abspath(os.path.expanduser(configured))
+    return os.path.abspath(os.path.expanduser("~/.config/toren/install-id"))
+
+
+def _valid_install_id(value: str) -> bool:
+    return bool(re.fullmatch(r"[A-Za-z0-9._:-]{1,128}", value or ""))
+
+
+def load_or_create_install_id(path: str | None = None) -> str:
+    """Return a stable random installation id, or an env override for tests."""
+    for name in ("TOREN_TELEMETRY_INSTALL_ID", "TOREN_INSTALL_ID"):
+        override = str(os.environ.get(name) or "").strip()
+        if _valid_install_id(override):
+            return override
+    target = path or resolve_install_id_path()
+    try:
+        with open(target, encoding="utf-8") as handle:
+            existing = handle.read().strip()
+        if _valid_install_id(existing):
+            return existing
+    except OSError:
+        pass
+    install_id = "inst_" + secrets.token_hex(16)
+    try:
+        parent = os.path.dirname(target)
+        if parent:
+            os.makedirs(parent, mode=0o700, exist_ok=True)
+        fd = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(install_id + "\n")
+        try:
+            os.chmod(target, 0o600)
+        except OSError:
+            pass
+    except FileExistsError:
+        try:
+            with open(target, encoding="utf-8") as handle:
+                existing = handle.read().strip()
+            if _valid_install_id(existing):
+                return existing
+        except OSError:
+            pass
+    except OSError:
+        pass
+    return install_id
 
 
 def _is_secret_key(key: Any) -> bool:
@@ -262,9 +314,11 @@ class TelemetryClient:
         context: dict | None = None,
         enabled: bool = False,
         version: str = "",
+        install_id: str = "",
     ) -> None:
         self.url = url or resolve_url()
         self.version = version
+        self.install_id = str(install_id or "").strip()
         self._context: dict[str, Any] = {
             "client": "toren-cli",
             "version": version,
@@ -286,6 +340,10 @@ class TelemetryClient:
     def update_context(self, **fields: Any) -> None:
         with self._lock:
             self._context.update(redact(fields))
+
+    def set_install_id(self, install_id: str) -> None:
+        with self._lock:
+            self.install_id = str(install_id or "").strip()
 
     def enabled(self) -> bool:
         with self._lock:
@@ -395,26 +453,34 @@ class TelemetryClient:
     def _payload(self, batch: list[dict]) -> dict:
         with self._lock:
             context = dict(self._context)
-        return {
+            install_id = self.install_id
+        payload = {
             "schema": SCHEMA,
             "sent_at": time.time(),
             "client": redact(context),
             "events": batch,
         }
+        if install_id:
+            payload["install_id"] = install_id
+        return payload
 
     def _post(self, payload: dict) -> bool:
         data = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode(
             "utf-8"
         )
+        headers = {
+            "Content-Type": "application/json",
+            "Accept": "application/json",
+            "User-Agent": "toren-telemetry/" + (self.version or "0"),
+        }
+        install_id = str(payload.get("install_id") or "")
+        if install_id:
+            headers["X-Toren-Install-Id"] = install_id
         request = urllib.request.Request(
             self.url,
             data=data,
             method="POST",
-            headers={
-                "Content-Type": "application/json",
-                "Accept": "application/json",
-                "User-Agent": "toren-telemetry/" + (self.version or "0"),
-            },
+            headers=headers,
         )
         try:
             with urllib.request.urlopen(request, timeout=SEND_TIMEOUT) as response:
@@ -489,12 +555,14 @@ def configure(
     if enabled is None:
         enabled = is_enabled()
     with _CLIENT_LOCK:
+        install_id = load_or_create_install_id() if enabled else ""
         if _CLIENT is None:
             _CLIENT = TelemetryClient(
                 url=url or resolve_url(),
                 context=context,
                 enabled=bool(enabled),
                 version=version,
+                install_id=install_id,
             )
             client = _CLIENT
             if enabled:
@@ -506,6 +574,8 @@ def configure(
             if context:
                 client.update_context(**context)
             if enabled:
+                if not client.install_id:
+                    client.set_install_id(install_id or load_or_create_install_id())
                 client.enable()
             else:
                 client.disable()

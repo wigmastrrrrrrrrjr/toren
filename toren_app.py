@@ -587,6 +587,16 @@ COMMANDS: list[tuple[str, str, str]] = [
 ]
 
 
+def all_commands() -> list[tuple[str, str, str]]:
+    commands = list(COMMANDS)
+    seen = {item[0] for item in commands}
+    for cmd, arg, desc in toren_plugins.PLUGIN_COMMANDS:
+        if cmd not in seen:
+            commands.append((cmd, arg, desc))
+            seen.add(cmd)
+    return commands
+
+
 def draw_panel(
     screen: Screen,
     x: int,
@@ -1527,10 +1537,11 @@ class TuiApp(Application):
             return []
         if " " in text:
             return []
-        items = [item for item in COMMANDS if item[0].startswith(text)]
+        commands = all_commands()
+        items = [item for item in commands if item[0].startswith(text)]
         if not items and text != "/":
             query = text.lstrip("/")
-            items = [item for item in COMMANDS if query in item[0].lstrip("/")]
+            items = [item for item in commands if query in item[0].lstrip("/")]
         return items
 
     def _draw_palette(self, screen: Screen, lay: dict) -> None:
@@ -1951,7 +1962,7 @@ class TuiApp(Application):
         row("wheel / click", "scroll transcript / toggle blocks")
         row("tab", "complete highlighted command")
         section("commands")
-        for cmd, arg, desc in COMMANDS:
+        for cmd, arg, desc in all_commands():
             label = cmd + (" " + arg if arg else "")
             row(label, desc, key_w=24)
         section("sessions")
@@ -3148,9 +3159,24 @@ class TuiApp(Application):
         if cmd == "/plugins":
             summary = toren_plugins.load_plugins(str(self.state.get("cwd") or os.getcwd()))
             self._add_info("plugins: " + (", ".join(summary["loaded"]) or "(none)"), "info")
+            for plugin in summary.get("pending", []):
+                self._add_info(
+                    "pending project plugin: " + str(plugin.get("path", ""))
+                    + " sha256 " + str(plugin.get("sha256", "")),
+                    "warn",
+                )
+                self._add_info(
+                    "approve with: toren plugins approve " + str(plugin.get("path", "")),
+                    "info",
+                )
             if summary["errors"]:
                 for err in summary["errors"]:
                     self._add_info(err, "error")
+            return
+        if toren_plugins.plugin_command_handler(cmd) is not None:
+            ok, message = self.core.run_plugin_command(cmd, arg)
+            if message:
+                self._add_info(message, "ok" if ok else "error")
             return
         self._add_info(f"unknown command \u00b7 {cmd} \u00b7 type /help", "error")
 

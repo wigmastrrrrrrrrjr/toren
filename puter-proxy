@@ -8,20 +8,78 @@
 //   - port:  PUTER_PROXY_PORT, default 8788, bound to 127.0.0.1
 
 import http from "node:http"
-import { readFileSync } from "node:fs"
+import { chmodSync, mkdirSync, readFileSync, writeFileSync } from "node:fs"
+import { randomBytes, timingSafeEqual } from "node:crypto"
 import { homedir } from "node:os"
-import { join, resolve } from "node:path"
+import { dirname, join, resolve } from "node:path"
 
-const PUTER_API = "https://api.puter.com/drivers/call"
-const PORT = Number(process.env.PUTER_PROXY_PORT || 8788)
-const TOKEN_FILE = (() => {
-  const custom = process.env.PUTER_TOKEN_FILE
-  if (!custom) return join(homedir(), ".config", "puter", "token")
+function resolveUserPath(value, fallback) {
+  const custom = String(value || "").trim()
+  if (!custom) return fallback
   if (custom === "~") return homedir()
   if (custom.startsWith("~/")) return resolve(join(homedir(), custom.slice(2)))
   return resolve(custom)
+}
+
+function positiveInt(name, fallback, min, max) {
+  const raw = Number(process.env[name])
+  if (!Number.isFinite(raw) || raw <= 0) return fallback
+  return Math.max(min, Math.min(max, Math.floor(raw)))
+}
+
+const PUTER_API = (() => {
+  const raw = String(process.env.PUTER_API_URL || "https://api.puter.com/drivers/call").trim()
+  if (!raw) return "https://api.puter.com/drivers/call"
+  return raw
 })()
+const PORT = Number(process.env.PUTER_PROXY_PORT || 8788)
+const TOKEN_FILE = resolveUserPath(process.env.PUTER_TOKEN_FILE, join(homedir(), ".config", "puter", "token"))
+const PROXY_TOKEN_FILE = resolveUserPath(
+  process.env.PUTER_PROXY_TOKEN_FILE,
+  join(homedir(), ".config", "puter", "proxy-token"),
+)
 const ENV_NAMES = ["PUTER_TOKEN", "PUTER_AUTH_TOKEN"]
+const MAX_BODY_BYTES = positiveInt("PUTER_PROXY_MAX_BODY_BYTES", 2 * 1024 * 1024, 1024, 64 * 1024 * 1024)
+const MAX_CONCURRENCY = positiveInt("PUTER_PROXY_MAX_CONCURRENCY", 4, 1, 64)
+const REQUEST_TIMEOUT_MS = positiveInt("PUTER_PROXY_REQUEST_TIMEOUT_MS", 120_000, 1000, 600_000)
+
+function parseOrigins(value) {
+  const out = []
+  for (const part of String(value || "").split(",")) {
+    const origin = part.trim()
+    if (!origin || origin === "*" || origin === "null") continue
+    try {
+      const parsed = new URL(origin)
+      if (parsed.protocol !== "http:" && parsed.protocol !== "https:") continue
+      if (parsed.origin === origin) out.push(origin)
+    } catch {}
+  }
+  return [...new Set(out)]
+}
+
+const ALLOWED_ORIGINS = parseOrigins(process.env.PUTER_PROXY_ALLOWED_ORIGINS)
+
+function loadProxyToken() {
+  const fromEnv = String(process.env.PUTER_PROXY_API_KEY || "").trim()
+  if (fromEnv) return fromEnv
+  try {
+    const existing = readFileSync(PROXY_TOKEN_FILE, "utf8").trim()
+    if (existing) return existing
+  } catch {}
+  const token = randomBytes(32).toString("base64url")
+  try {
+    mkdirSync(dirname(PROXY_TOKEN_FILE), { recursive: true, mode: 0o700 })
+    writeFileSync(PROXY_TOKEN_FILE, token + "\n", { mode: 0o600 })
+    try {
+      chmodSync(PROXY_TOKEN_FILE, 0o600)
+    } catch {}
+  } catch (err) {
+    console.error(`[puter-proxy] could not persist local proxy token: ${err instanceof Error ? err.message : String(err)}`)
+  }
+  return token
+}
+
+const PROXY_TOKEN = loadProxyToken()
 
 const MODELS = [
   { id: "deepseek-flash", puterId: "deepseek:deepseek/deepseek-flash", name: "DeepSeek V4.1 Flash (Puter)" },
@@ -58,23 +116,53 @@ function json(res, code, body) {
   res.writeHead(code, {
     "Content-Type": "application/json",
     "Content-Length": Buffer.byteLength(raw),
-    "Access-Control-Allow-Origin": "*",
   })
   res.end(raw)
 }
 
-function readBody(req) {
+class HttpError extends Error {
+  constructor(status, message, body) {
+    super(message)
+    this.status = status
+    this.body = body
+  }
+}
+
+function readBody(req, maxBytes = MAX_BODY_BYTES) {
   return new Promise((resolve, reject) => {
-    let data = ""
-    req.on("data", (chunk) => {
-      data += chunk
-      if (data.length > 8 * 1024 * 1024) {
-        reject(new Error("request body too large"))
-        req.destroy()
+    const declared = Number(req.headers["content-length"] || "0")
+    if (Number.isFinite(declared) && declared > maxBytes) {
+      reject(new HttpError(413, `request body too large (limit ${maxBytes} bytes)`))
+      req.resume()
+      return
+    }
+    let chunks = []
+    let total = 0
+    let settled = false
+    const fail = (err) => {
+      if (settled) return
+      settled = true
+      reject(err)
+    }
+    const onData = (chunk) => {
+      if (settled) return
+      total += chunk.length
+      if (total > maxBytes) {
+        chunks = []
+        fail(new HttpError(413, `request body too large (limit ${maxBytes} bytes)`))
+        req.removeListener("data", onData)
+        req.resume()
+        return
       }
+      chunks.push(chunk)
+    }
+    req.on("data", onData)
+    req.on("end", () => {
+      if (settled) return
+      settled = true
+      resolve(Buffer.concat(chunks).toString("utf8"))
     })
-    req.on("end", () => resolve(data))
-    req.on("error", reject)
+    req.on("error", (err) => fail(err))
   })
 }
 
@@ -254,14 +342,6 @@ function responsesToChat(body) {
 
 // --- Puter transport ---------------------------------------------------------
 
-class HttpError extends Error {
-  constructor(status, message, body) {
-    super(message)
-    this.status = status
-    this.body = body
-  }
-}
-
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms))
 
 function buildPuterArgs({ model, messages, maxTokens, temperature, tools, toolChoice, stream }) {
@@ -323,12 +403,23 @@ async function puterCall({ token, model, messages, maxTokens, temperature, tools
   return parsed
 }
 
+function abortError(signal) {
+  return new HttpError(504, "Puter upstream request timed out")
+}
+
+function isAbortError(err, signal) {
+  if (signal && signal.aborted) return true
+  return Boolean(err && (err.name === "AbortError" || err.name === "TimeoutError"))
+}
+
 async function puterCallWithRetry(args) {
   let delay = 1500
   for (let attempt = 0; ; attempt++) {
+    if (args.signal && args.signal.aborted) throw abortError(args.signal)
     try {
       return await puterCall(args)
     } catch (err) {
+      if (isAbortError(err, args.signal)) throw abortError(args.signal)
       const status = err instanceof HttpError ? err.status : 0
       const msg = err instanceof Error ? err.message : String(err)
       const retryable =
@@ -340,6 +431,7 @@ async function puterCallWithRetry(args) {
         /too_many_requests|credits_reserved|reserved by requests|usage is reserved/i.test(msg)
       if (!retryable || attempt >= 3) throw err
       await sleep(delay + Math.floor(Math.random() * 400))
+      if (args.signal && args.signal.aborted) throw abortError(args.signal)
       delay *= 2
     }
   }
@@ -380,9 +472,11 @@ async function puterStreamFetch({ token, model, messages, maxTokens, temperature
 async function puterStreamFetchWithRetry(args) {
   let delay = 1500
   for (let attempt = 0; ; attempt++) {
+    if (args.signal && args.signal.aborted) throw abortError(args.signal)
     try {
       return await puterStreamFetch(args)
     } catch (err) {
+      if (isAbortError(err, args.signal)) throw abortError(args.signal)
       const status = err instanceof HttpError ? err.status : 0
       const msg = err instanceof Error ? err.message : String(err)
       const retryable =
@@ -394,6 +488,7 @@ async function puterStreamFetchWithRetry(args) {
         /too_many_requests|credits_reserved|reserved by requests|usage is reserved/i.test(msg)
       if (!retryable || attempt >= 3) throw err
       await sleep(delay + Math.floor(Math.random() * 400))
+      if (args.signal && args.signal.aborted) throw abortError(args.signal)
       delay *= 2
     }
   }
@@ -555,7 +650,6 @@ function writeResponsesStream(res, chatResponse) {
     "Content-Type": "text/event-stream",
     "Cache-Control": "no-cache",
     Connection: "keep-alive",
-    "Access-Control-Allow-Origin": "*",
   })
 
   emit("response.created", { response: responseObject(id, model, "in_progress", [], null) })
@@ -632,7 +726,7 @@ function writeResponsesStream(res, chatResponse) {
 
 // --- Handlers ---------------------------------------------------------------
 
-async function handleChat(req, res) {
+async function handleChat(req, res, signal) {
   const raw = await readBody(req)
   let body
   try {
@@ -660,14 +754,15 @@ async function handleChat(req, res) {
       temperature: typeof body.temperature === "number" ? body.temperature : undefined,
       tools: Array.isArray(body.tools) && body.tools.length ? body.tools : undefined,
       toolChoice: body.tool_choice,
+      signal,
     }),
   )
 
   json(res, 200, toChatResponse(result, model))
 }
 
-async function streamResponses(res, chat, token) {
-  const upstream = await puterStreamFetchWithRetry({ token, ...chat })
+async function streamResponses(res, chat, token, signal) {
+  const upstream = await puterStreamFetchWithRetry({ token, ...chat, signal })
   const id = uid("resp")
   let seq = 0
   let clientGone = false
@@ -680,7 +775,6 @@ async function streamResponses(res, chat, token) {
     "Content-Type": "text/event-stream",
     "Cache-Control": "no-cache",
     Connection: "keep-alive",
-    "Access-Control-Allow-Origin": "*",
     "X-Accel-Buffering": "no",
   })
   emit("response.created", { response: responseObject(id, chat.model, "in_progress", [], null) })
@@ -892,7 +986,7 @@ async function streamResponses(res, chat, token) {
   res.end()
 }
 
-async function handleResponses(req, res) {
+async function handleResponses(req, res, signal) {
   const raw = await readBody(req)
   let body
   try {
@@ -906,27 +1000,74 @@ async function handleResponses(req, res) {
   if (!token) throw new HttpError(401, "Missing Puter token: set PUTER_TOKEN or ~/.config/puter/token")
 
   if (body.stream) {
-    await withMutex(() => streamResponses(res, chat, token))
+    await withMutex(() => streamResponses(res, chat, token, signal))
     return
   }
 
-  const result = await withMutex(() => puterCallWithRetry({ token, ...chat }))
+  const result = await withMutex(() => puterCallWithRetry({ token, ...chat, signal }))
   const response = toChatResponse(result, chat.model)
   // Non-streaming Responses API shape.
   const msg = response.choices?.[0]?.message ?? {}
   json(res, 200, responseObject(uid("resp"), chat.model, "completed", buildResponseItems(msg), response.usage))
 }
 
+let activeRequests = 0
+
+function allowedHostHeader(host) {
+  const value = String(host || "").trim().toLowerCase()
+  const allowed = new Set([
+    `127.0.0.1:${PORT}`,
+    `localhost:${PORT}`,
+    `[::1]:${PORT}`,
+  ])
+  if (PORT === 80) {
+    allowed.add("127.0.0.1")
+    allowed.add("localhost")
+    allowed.add("[::1]")
+  }
+  return allowed.has(value)
+}
+
+function proxyAuthorized(req) {
+  const raw = req.headers["x-puter-proxy-token"]
+  const header = Array.isArray(raw) ? raw[0] : raw
+  let provided = String(header || "").trim()
+  if (!provided) {
+    const auth = String(req.headers.authorization || "")
+    const match = auth.match(/^Bearer\s+(.+)$/i)
+    if (match) provided = match[1].trim()
+  }
+  const left = Buffer.from(provided)
+  const right = Buffer.from(PROXY_TOKEN)
+  return left.length === right.length && left.length > 0 && timingSafeEqual(left, right)
+}
+
 const server = http.createServer(async (req, res) => {
+  let counted = false
   try {
+    if (!allowedHostHeader(req.headers.host)) {
+      json(res, 403, { error: { message: "Host not allowed", type: "forbidden" } })
+      return
+    }
+    const origin = String(req.headers.origin || "").trim()
+    if (origin) {
+      if (!ALLOWED_ORIGINS.includes(origin)) {
+        json(res, 403, { error: { message: "Origin not allowed", type: "forbidden" } })
+        return
+      }
+      res.setHeader("Access-Control-Allow-Origin", origin)
+      res.setHeader("Vary", "Origin")
+    }
+
     const url = new URL(req.url || "/", "http://127.0.0.1")
 
     if (req.method === "OPTIONS") {
-      res.writeHead(204, {
-        "Access-Control-Allow-Origin": "*",
+      const headers = {
         "Access-Control-Allow-Methods": "GET,POST,OPTIONS",
-        "Access-Control-Allow-Headers": "Content-Type, Authorization",
-      })
+        "Access-Control-Allow-Headers": "Content-Type, Authorization, X-Puter-Proxy-Token",
+        "Access-Control-Max-Age": "600",
+      }
+      res.writeHead(204, headers)
       res.end()
       return
     }
@@ -941,31 +1082,51 @@ const server = http.createServer(async (req, res) => {
       return
     }
 
-    if (req.method === "GET" && (url.pathname === "/v1/models" || url.pathname === "/models")) {
-      json(res, 200, {
-        object: "list",
-        data: MODELS.map((m) => ({
-          id: m.id,
-          object: "model",
-          created: Math.floor(Date.now() / 1000),
-          owned_by: "puter",
-          name: m.name,
-        })),
-      })
+    if (!proxyAuthorized(req)) {
+      json(res, 401, { error: { message: "Missing or invalid local proxy token.", type: "authentication_error" } })
       return
     }
 
-    if (req.method === "POST" && (url.pathname === "/v1/chat/completions" || url.pathname === "/chat/completions")) {
-      await handleChat(req, res)
+    if (activeRequests >= MAX_CONCURRENCY) {
+      res.setHeader("Retry-After", "1")
+      json(res, 429, { error: { message: "Too many concurrent requests.", type: "rate_limited" } })
       return
     }
+    activeRequests += 1
+    counted = true
 
-    if (req.method === "POST" && (url.pathname === "/v1/responses" || url.pathname === "/responses")) {
-      await handleResponses(req, res)
-      return
+    const controller = new AbortController()
+    const timer = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS)
+
+    try {
+      if (req.method === "GET" && (url.pathname === "/v1/models" || url.pathname === "/models")) {
+        json(res, 200, {
+          object: "list",
+          data: MODELS.map((m) => ({
+            id: m.id,
+            object: "model",
+            created: Math.floor(Date.now() / 1000),
+            owned_by: "puter",
+            name: m.name,
+          })),
+        })
+        return
+      }
+
+      if (req.method === "POST" && (url.pathname === "/v1/chat/completions" || url.pathname === "/chat/completions")) {
+        await handleChat(req, res, controller.signal)
+        return
+      }
+
+      if (req.method === "POST" && (url.pathname === "/v1/responses" || url.pathname === "/responses")) {
+        await handleResponses(req, res, controller.signal)
+        return
+      }
+
+      json(res, 404, { error: { message: `Not found: ${req.method} ${url.pathname}`, type: "not_found" } })
+    } finally {
+      clearTimeout(timer)
     }
-
-    json(res, 404, { error: { message: `Not found: ${req.method} ${url.pathname}`, type: "not_found" } })
   } catch (err) {
     const status = err instanceof HttpError ? err.status : 500
     const message = err instanceof Error ? err.message : String(err)
@@ -973,11 +1134,23 @@ const server = http.createServer(async (req, res) => {
       err instanceof HttpError && err.body && typeof err.body === "object"
         ? { error: { message, type: "puter_error", upstream: err.body } }
         : { error: { message, type: "puter_error" } }
+    if (status === 413) {
+      try {
+        res.setHeader("Connection", "close")
+      } catch {}
+    }
     if (!res.headersSent) json(res, status, body)
     else try { res.end() } catch {}
+  } finally {
+    if (counted) activeRequests = Math.max(0, activeRequests - 1)
   }
 })
 
+server.requestTimeout = REQUEST_TIMEOUT_MS + 5000
+server.headersTimeout = Math.min(60_000, REQUEST_TIMEOUT_MS + 1000)
+server.keepAliveTimeout = 5000
+
 server.listen(PORT, "127.0.0.1", () => {
   console.log(`[puter-proxy] listening on http://127.0.0.1:${PORT} (token ${readToken() ? "configured" : "MISSING"})`)
+  if (ALLOWED_ORIGINS.length) console.log(`[puter-proxy] allowed origins: ${ALLOWED_ORIGINS.join(", ")}`)
 })

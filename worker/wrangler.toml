@@ -11,3 +11,11 @@ id = "1dd5ee08237c49f6a7ea27a9b2b0b49c"
 
 [observability]
 enabled = true
+
+[[durable_objects.bindings]]
+name = "ACCOUNTS"
+class_name = "AccountStore"
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["AccountStore"]

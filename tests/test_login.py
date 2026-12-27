@@ -400,8 +400,11 @@ class ProxyTokenFileTest(unittest.TestCase):
             env = dict(os.environ)
             env.pop("PUTER_TOKEN", None)
             env.pop("PUTER_AUTH_TOKEN", None)
+            env.pop("PUTER_PROXY_API_KEY", None)
+            env["HOME"] = tmp
             env["PUTER_PROXY_PORT"] = str(port)
             env["PUTER_TOKEN_FILE"] = target
+            env["PUTER_PROXY_TOKEN_FILE"] = os.path.join(tmp, "proxy-token")
             proc = subprocess.Popen(
                 ["node", str(ROOT / "puter-proxy")],
                 stdout=subprocess.DEVNULL,
