@@ -1,0 +1,13 @@
+{
+  "name": "toren-desktop",
+  "version": "2.1.0",
+  "description": "Toren desktop client (headless server backend)",
+  "main": "main.js",
+  "scripts": {
+    "start": "electron .",
+    "start:headless": "node main.js --headless"
+  },
+  "dependencies": {
+    "electron": "^30.0.0"
+  }
+}
