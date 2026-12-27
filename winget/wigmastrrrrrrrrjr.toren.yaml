@@ -1,5 +1,5 @@
 PackageIdentifier: wigmastrrrrrrrrjr.toren
-PackageVersion: 2.0.3
+PackageVersion: 2.1.0
 PackageLocale: en-US
 Publisher: toren AI team
 PackageName: toren
@@ -12,13 +12,13 @@ Installers:
     NestedInstallerFiles:
       - RelativeFilePath: toren/toren.cmd
         PortableCommandAlias: toren
-    InstallerUrl: https://github.com/wigmastrrrrrrrrjr/toren/releases/download/v2.0.3/toren.zip
-    InstallerSha256: 0480c089ae65f2b25f6ad2aaae5b744d1fc05e4332173fa101244bf32df161e4
+    InstallerUrl: https://github.com/wigmastrrrrrrrrjr/toren/releases/download/v2.1.0/toren.zip
+    InstallerSha256: 34b61e439402f977457812d954886cdf59cd8b5fdb2cdbde878f3d6b305ca6f3
 ManifestType: installer
 ManifestVersion: 1.6.0
 ---
 PackageIdentifier: wigmastrrrrrrrrjr.toren
-PackageVersion: 2.0.3
+PackageVersion: 2.1.0
 PackageLocale: en-US
 Publisher: toren AI team
 PackageName: toren
@@ -35,6 +35,6 @@ ManifestType: defaultLocale
 ManifestVersion: 1.6.0
 ---
 PackageIdentifier: wigmastrrrrrrrrjr.toren
-PackageVersion: 2.0.3
+PackageVersion: 2.1.0
 ManifestType: version
 ManifestVersion: 1.6.0
