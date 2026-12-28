@@ -28,6 +28,10 @@ env/
 .pytest_cache/
 .mypy_cache/
 .ruff_cache/
+
+# Build artifacts
+dist/
+web/
 .coverage
 htmlcov/
 

@@ -324,6 +324,26 @@ toren plugins revoke /path/to/project/.toren/plugins/example.py
 
 Interactively, `toren plugins approve` asks for confirmation before saving the approval. In scripts, pass `--yes` after reviewing the file and hash. Approvals are stored in `~/.config/toren/plugin-trust.json` (mode `0600`, override with `TOREN_PLUGIN_TRUST_FILE`) and are tied to the resolved path and SHA-256 of the plugin file. If the plugin content changes, the old approval is invalid and the plugin becomes pending again. Symlinks that escape the project plugin directory are ignored.
 
+## MCP servers
+
+Toren can connect to [Model Context Protocol](https://modelcontextprotocol.io) (MCP) servers over stdio and expose each server's tools to the model. MCP servers are arbitrary child processes that run with your user's permissions, so only connect to servers you trust.
+
+- `toren mcp add <name> <command> [args...]` — connect to an MCP server and expose its tools.
+- `toren mcp list` — list connected servers and tool counts.
+- `toren mcp remove <name>` — disconnect a server.
+- The model can also call MCP tools directly through the normal tool-approval flow.
+
+MCP tool names are exposed as `mcp_<server>__<tool>` (MCP-specific characters are sanitized to underscores). Every MCP tool call requires the same user approval as any other tool, unless `/yes` or `-y` is active.
+
+Server configuration is persisted in `~/.config/toren/config.json` (mode `0600`) under `mcp_servers` and reconnected on startup. Because persisted config may contain command arguments and environment variables, treat it as sensitive and keep it mode `0600`.
+
+Example — adding the filesystem MCP server (you'll be prompted to approve):
+
+```bash
+toren mcp add files npx @modelcontextprotocol/server-filesystem /tmp
+toren mcp list
+```
+
 ## Telemetry
 
 Bug-help telemetry is opt-in and off by default. Turn it on or off from the shell or from inside Toren:

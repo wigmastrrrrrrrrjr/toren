@@ -32,6 +32,8 @@ In scope:
   inline `<|tool|>` tokens).
 - Project-local plugin code executing without explicit approval tied to its
   resolved path and content hash, or approvals surviving content changes.
+- MCP server connections executing arbitrary code without user approval, or
+  MCP tool calls bypassing the approval gate.
 - Updater or installer accepting archives without a valid signature from the
   pinned release key, accepting non-HTTPS release URLs, or extracting unsafe
   archive entries.
@@ -65,6 +67,12 @@ Out of scope:
   `~/.config/toren/plugin-trust.json` (mode `0600`), tied to the resolved path
   and SHA-256 digest. Content changes invalidate approval. Symlinks escaping
   the plugin directory are ignored. There is no sandbox.
+- **MCP servers**: MCP servers run as child processes with the user's
+  permissions and are connected over stdio. Each server must be explicitly
+  added (`toren mcp add` or the `mcp_add_server` tool) and is persisted in the
+  Toren config (mode `0600`). Every MCP tool call goes through the normal
+  approval prompt unless `/yes` or `-y` is active. Only connect to servers you
+  trust; there is no sandbox.
 - **Local proxy**: `puter-proxy` binds to `127.0.0.1`, validates `Host`, rejects
   unknown `Origin` headers, and requires a random local token stored in
   `~/.config/puter/proxy-token` (mode `0600`) or `PUTER_PROXY_API_KEY`. Default

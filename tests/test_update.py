@@ -39,6 +39,7 @@ RUNTIME_FILES = (
     "toren_checkpoints.py",
     "toren_export.py",
     "toren_plugins.py",
+    "toren_mcp.py",
     "toren_view.py",
     "puter-proxy",
     "toren_tui/__init__.py",

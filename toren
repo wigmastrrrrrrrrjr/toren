@@ -68,6 +68,7 @@ try:
     import toren_telemetry
     import toren_checkpoints
     import toren_export
+    import toren_mcp
     import toren_plugins
     import toren_view
 except ModuleNotFoundError as _exc:
@@ -488,6 +489,85 @@ TOOLS = [
             },
         },
     },
+    {
+        "type": "function",
+        "name": "mcp_add_server",
+        "description": "Connect to an MCP (Model Context Protocol) server over stdio and expose its tools. Persisted in config.",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "name": {"type": "string", "description": "Unique name for the MCP server."},
+                "command": {"type": "string", "description": "Executable to launch the MCP server (e.g. npx, node, python)."},
+                "args": {"type": "array", "items": {"type": "string"}, "description": "Command-line arguments."},
+                "env": {"type": "object", "additionalProperties": {"type": "string"}, "description": "Extra environment variables."},
+                "cwd": {"type": "string", "description": "Working directory for the server process."},
+            },
+            "required": ["name", "command"],
+        },
+    },
+    {
+        "type": "function",
+        "name": "mcp_remove_server",
+        "description": "Disconnect and remove an MCP server by name.",
+        "parameters": {
+            "type": "object",
+            "properties": {"name": {"type": "string", "description": "MCP server name to remove."}},
+            "required": ["name"],
+        },
+    },
+    {
+        "type": "function",
+        "name": "mcp_list_servers",
+        "description": "List connected MCP servers and their tool counts.",
+        "parameters": {"type": "object", "properties": {}},
+    },
+    {
+        "type": "function",
+        "name": "mcp_list_tools",
+        "description": "List all tools exposed by connected MCP servers.",
+        "parameters": {"type": "object", "properties": {}},
+    },
+    {
+        "type": "function",
+        "name": "mcp_call_tool",
+        "description": "Call a tool on a connected MCP server directly (server, tool, args).",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "server": {"type": "string", "description": "MCP server name."},
+                "tool": {"type": "string", "description": "MCP tool name."},
+                "args": {"type": "object", "description": "Tool arguments."},
+                "timeout": {"type": "integer", "description": "Timeout in seconds (default 60)."},
+            },
+            "required": ["server", "tool"],
+        },
+    },
+    {
+        "type": "function",
+        "name": "plugin_add",
+        "description": "Approve and load a project-local plugin file (path + SHA-256).",
+        "parameters": {
+            "type": "object",
+            "properties": {"path": {"type": "string", "description": "Path to a plugin .py file."}},
+            "required": ["path"],
+        },
+    },
+    {
+        "type": "function",
+        "name": "plugin_revoke",
+        "description": "Revoke approval for a project-local plugin by path.",
+        "parameters": {
+            "type": "object",
+            "properties": {"path": {"type": "string", "description": "Plugin path to revoke."}},
+            "required": ["path"],
+        },
+    },
+    {
+        "type": "function",
+        "name": "plugin_list",
+        "description": "List loaded plugins and pending project-plugin approvals.",
+        "parameters": {"type": "object", "properties": {}},
+    },
 ]
 
 TOOL_LABELS = {
@@ -774,6 +854,10 @@ STATE: dict = {
         "monthly": {},
     },
 }
+
+
+# Shared MCP client. Persisted servers are connected in prepare().
+mcp_client = toren_mcp.mcp_client
 
 
 def load_config() -> dict:
@@ -2996,6 +3080,45 @@ def _run_tool_impl(
             preview(result)
         return result
 
+    # --- Toren-managed MCP / plugin tools ---
+    if name == "mcp_add_server":
+        return _mcp_add_server(args, approve_fn, report, preview)
+    if name == "mcp_remove_server":
+        return _mcp_remove_server(args, approve_fn, report, preview)
+    if name == "mcp_list_servers":
+        return _mcp_list_servers(report, preview)
+    if name == "mcp_list_tools":
+        return _mcp_list_tools(report, preview)
+    if name == "mcp_call_tool":
+        return _mcp_call_tool(args, approve_fn, report, preview)
+    if name == "plugin_add":
+        return _plugin_add(args, approve_fn, report, preview)
+    if name == "plugin_revoke":
+        return _plugin_revoke(args, approve_fn, report, preview)
+    if name == "plugin_list":
+        return _plugin_list(report, preview)
+
+    mcp_mapping = mcp_client.handler_for(name)
+    if mcp_mapping is not None:
+        server, tool = mcp_mapping
+        try:
+            detail = json.dumps(args, ensure_ascii=False, separators=(",", ":"))
+        except Exception:
+            detail = str(args)
+        detail = detail[:240]
+        if not approve_fn(name, detail):
+            report(False, "denied")
+            return "User denied this request."
+        try:
+            result = mcp_client.call_tool(server, tool, args)
+        except toren_mcp.MCPError as exc:
+            return _tool_fail(report, f"mcp {server}/{tool}", str(exc))
+        text = toren_mcp.mcp_result_text(result)
+        report(True, f"mcp {server}/{tool}")
+        if on_output is not None and text:
+            preview(text)
+        return text[:20000]
+
     plugin_handler = toren_plugins.plugin_tool_handler(name)
     if plugin_handler is not None:
         try:
@@ -3026,6 +3149,166 @@ def _run_tool_impl(
         return text[:20000]
 
     return _tool_fail(report, name or "tool", f"Unknown tool: {name}")
+
+
+def _persist_mcp_config() -> None:
+    """Persist connected MCP servers to the Toren config file."""
+    cfg = load_config()
+    servers = []
+    for s in mcp_client.servers.values():
+        servers.append(
+            {
+                "name": s.name,
+                "command": s.command,
+                "args": s.args,
+                "env": s.env,
+                "cwd": s.cwd,
+            }
+        )
+    cfg["mcp_servers"] = servers
+    save_config(cfg)
+
+
+def _mcp_add_server(args, approve_fn, report, preview) -> str:
+    name = str(args.get("name", "")).strip()
+    command = str(args.get("command", "")).strip()
+    if not name or not command:
+        return _tool_fail(report, "mcp_add_server", "name and command are required.")
+    if not approve_fn("mcp_add_server", f"{name} {command}"):
+        report(False, "denied")
+        return "User denied adding MCP server."
+    args_list = tuple(str(a) for a in (args.get("args") or []))
+    env = args.get("env") or {}
+    cwd = args.get("cwd") or None
+    if not isinstance(env, dict):
+        return _tool_fail(report, "mcp_add_server", "env must be an object.")
+    try:
+        server = mcp_client.add_server(name, command, args_list, env, cwd)
+    except toren_mcp.MCPError as exc:
+        return _tool_fail(report, f"mcp_add_server {name}", str(exc))
+    _persist_mcp_config()
+    report(True, f"mcp_add_server {name}")
+    preview(f"Connected MCP server {name!r} ({len(server.tools)} tools).")
+    return f"Connected MCP server {name!r} with {len(server.tools)} tools."
+
+
+def _mcp_remove_server(args, approve_fn, report, preview) -> str:
+    name = str(args.get("name", "")).strip()
+    if not name:
+        return _tool_fail(report, "mcp_remove_server", "name is required.")
+    if not approve_fn("mcp_remove_server", f"remove {name}"):
+        report(False, "denied")
+        return "User denied removing MCP server."
+    removed = mcp_client.remove_server(name)
+    if removed:
+        _persist_mcp_config()
+        report(True, f"mcp_remove_server {name}")
+        return f"Removed MCP server {name!r}."
+    return f"No MCP server named {name!r}."
+
+
+def _mcp_list_servers(report, preview) -> str:
+    servers = mcp_client.list_servers()
+    report(True, "mcp_list_servers")
+    if not servers:
+        return "No MCP servers connected."
+    lines = ["MCP servers:"]
+    for s in servers:
+        lines.append(
+            f"  {s['name']}: {s['command']} {' '.join(s['args'])} "
+            f"({s['tool_count']} tools, {'ok' if s['initialized'] else 'not ready'})"
+        )
+        if s.get("error"):
+            lines.append(f"    error: {s['error']}")
+    preview("\n".join(lines))
+    return "\n".join(lines)
+
+
+def _mcp_list_tools(report, preview) -> str:
+    report(True, "mcp_list_tools")
+    lines = ["MCP tools:"]
+    any_tools = False
+    for sname, server in mcp_client.servers.items():
+        for tool in server.tools:
+            any_tools = True
+            tname = str(tool.get("name", ""))
+            desc = str(tool.get("description") or "")
+            lines.append(f"  mcp__{sname}__{tname}: {desc}")
+    if not any_tools:
+        lines.append("  (none)")
+    preview("\n".join(lines))
+    return "\n".join(lines)
+
+
+def _mcp_call_tool(args, approve_fn, report, preview) -> str:
+    server = str(args.get("server", "")).strip()
+    tool = str(args.get("tool", "")).strip()
+    if not server or not tool:
+        return _tool_fail(report, "mcp_call_tool", "server and tool are required.")
+    tool_args = args.get("args") or {}
+    if not isinstance(tool_args, dict):
+        return _tool_fail(report, "mcp_call_tool", "args must be an object.")
+    timeout = int(args.get("timeout") or 60)
+    detail = f"{server}/{tool} {json.dumps(tool_args)[:200]}"
+    if not approve_fn("mcp_call_tool", detail):
+        report(False, "denied")
+        return "User denied MCP tool call."
+    try:
+        result = mcp_client.call_tool(server, tool, tool_args, timeout=timeout)
+    except toren_mcp.MCPError as exc:
+        return _tool_fail(report, f"mcp_call_tool {server}/{tool}", str(exc))
+    text = toren_mcp.mcp_result_text(result)
+    report(True, f"mcp_call_tool {server}/{tool}")
+    preview(text)
+    return text[:20000]
+
+
+def _plugin_add(args, approve_fn, report, preview) -> str:
+    path = str(args.get("path", "")).strip()
+    if not path:
+        return _tool_fail(report, "plugin_add", "path is required.")
+    if not approve_fn("plugin_add", f"approve plugin {path}"):
+        report(False, "denied")
+        return "User denied plugin approval."
+    try:
+        info = toren_plugins.approve_plugin(path)
+    except Exception as exc:
+        return _tool_fail(report, f"plugin_add {path}", str(exc))
+    report(True, f"plugin_add {path}")
+    preview(f"Approved plugin {info['name']} ({info['sha256'][:12]}...).")
+    return f"Approved plugin {info['name']} at {info['path']}."
+
+
+def _plugin_revoke(args, approve_fn, report, preview) -> str:
+    path = str(args.get("path", "")).strip()
+    if not path:
+        return _tool_fail(report, "plugin_revoke", "path is required.")
+    if not approve_fn("plugin_revoke", f"revoke plugin {path}"):
+        report(False, "denied")
+        return "User denied plugin revocation."
+    removed = toren_plugins.revoke_plugin(path)
+    if removed:
+        report(True, f"plugin_revoke {path}")
+        return f"Revoked plugin {path!r}."
+    return f"No approved plugin at {path!r}."
+
+
+def _plugin_list(report, preview) -> str:
+    report(True, "plugin_list")
+    summary = toren_plugins.load_plugins(STATE.get("cwd", os.getcwd()))
+    lines = [f"Loaded plugins: {', '.join(summary['loaded']) or '(none)'}"]
+    if summary["commands"]:
+        lines.append(f"Commands: {', '.join(summary['commands'])}")
+    if summary["tools"]:
+        lines.append(f"Tools: {', '.join(summary['tools'])}")
+    if summary["pending"]:
+        lines.append("Pending project plugins:")
+        for p in summary["pending"]:
+            lines.append(f"  {p.get('path')} sha256={p.get('sha256','')[:16]}...")
+    if summary["errors"]:
+        lines.append("Errors: " + "; ".join(summary["errors"]))
+    preview("\n".join(lines))
+    return "\n".join(lines)
 
 
 def run_plugin_command(command: str, arg: str = "") -> tuple[bool, str]:
@@ -3178,8 +3461,10 @@ def is_user_message(item: dict) -> bool:
 
 
 def all_tools() -> list[dict]:
-    """Built-in tools plus tools registered by plugins."""
-    return list(TOOLS) + list(toren_plugins.all_tool_schemas())
+    """Built-in tools plus tools registered by plugins and MCP servers."""
+    return list(TOOLS) + list(toren_plugins.all_tool_schemas()) + list(
+        mcp_client.tool_schemas()
+    )
 
 
 def build_payload(history: list[dict], model: str) -> dict:
@@ -4903,6 +5188,29 @@ HELP_LINES = (
 )
 
 
+def _connect_persisted_mcp_servers(cfg: dict) -> None:
+    """Reconnect MCP servers persisted in the config file."""
+    servers = cfg.get("mcp_servers")
+    if not isinstance(servers, list):
+        return
+    for entry in servers:
+        if not isinstance(entry, dict):
+            continue
+        name = str(entry.get("name", "")).strip()
+        command = str(entry.get("command", "")).strip()
+        if not name or not command:
+            continue
+        args_list = tuple(str(a) for a in (entry.get("args") or []))
+        env = entry.get("env") or {}
+        cwd = entry.get("cwd") or None
+        try:
+            mcp_client.add_server(name, command, args_list, env, cwd)
+        except toren_mcp.MCPError:
+            # A server that fails to start is skipped; the user can retry via
+            # the mcp_add_server tool or by fixing the config.
+            pass
+
+
 def prepare(args):
     """Resolve config, ensure the proxy, and restore any requested session."""
     cfg = load_config()
@@ -4961,6 +5269,8 @@ def prepare(args):
 
     plugin_summary = toren_plugins.load_plugins(STATE["cwd"])
     STATE["pending_plugins"] = plugin_summary.get("pending", [])
+
+    _connect_persisted_mcp_servers(cfg)
 
     models = ensure_proxy(base)
     if not models:
@@ -5188,6 +5498,71 @@ def handle_plugins_command(args: argparse.Namespace) -> int:
     return 0 if not summary["errors"] else 1
 
 
+def handle_mcp_command(args: argparse.Namespace) -> int:
+    # Reload servers persisted in the config file so CLI invocations see the
+    # same servers as a long-running session.
+    _connect_persisted_mcp_servers(load_config())
+    action = str(getattr(args, "action", None) or "list")
+    name = str(getattr(args, "name", None) or "").strip()
+    command = str(getattr(args, "server_cmd", None) or "").strip()
+    mcp_args = list(getattr(args, "mcp_args", []) or [])
+
+    servers = mcp_client.list_servers()
+    if action == "list":
+        if not servers:
+            print("No MCP servers connected.")
+            return 0
+        for s in servers:
+            state = "ok" if s["initialized"] else ("error: " + s["error"] if s["error"] else "pending")
+            print(f"{s['name']}: {s['command']} {' '.join(s['args'])} ({s['tool_count']} tools, {state})")
+        return 0
+
+    if action == "add":
+        if not name or not command:
+            print("usage: toren mcp add <name> <command> [args...]")
+            return 2
+        detail = f"{name} {command} {' '.join(mcp_args)}"
+        if not _mcp_interactive_approve("mcp_add_server", detail):
+            print("not approved")
+            return 1
+        try:
+            server = mcp_client.add_server(name, command, tuple(mcp_args), {}, None)
+        except toren_mcp.MCPError as exc:
+            print(f"error: {exc}")
+            return 1
+        _persist_mcp_config()
+        print(f"added {name}: {len(server.tools)} tools")
+        return 0
+
+    if action == "remove":
+        if not name:
+            print("usage: toren mcp remove <name>")
+            return 2
+        if not _mcp_interactive_approve("mcp_remove_server", f"remove {name}"):
+            print("not approved")
+            return 1
+        removed = mcp_client.remove_server(name)
+        if removed:
+            _persist_mcp_config()
+            print(f"removed {name}")
+            return 0
+        print(f"no such MCP server: {name}")
+        return 1
+
+    print(f"unknown mcp action: {action}")
+    return 2
+
+
+def _mcp_interactive_approve(action_name: str, detail: str) -> bool:
+    if not sys.stdin.isatty():
+        return True
+    try:
+        answer = input(f"Allow {action_name}? {detail} [y/N] ").strip().lower()
+    except (EOFError, KeyboardInterrupt):
+        return False
+    return answer in ("y", "yes")
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(
         prog="toren",
@@ -5377,6 +5752,12 @@ def main() -> int:
     plugins_parser.add_argument("--dir", dest="plugins_dir", default=None, help="override the user plugin directory")
     plugins_parser.add_argument("-y", "--yes", action="store_true", help="approve without an interactive confirmation")
 
+    mcp_parser = subparsers.add_parser("mcp", help="connect to and manage MCP servers")
+    mcp_parser.add_argument("action", nargs="?", default="list", choices=("list", "add", "remove"))
+    mcp_parser.add_argument("name", nargs="?", default=None, help="MCP server name (for add/remove)")
+    mcp_parser.add_argument("server_cmd", nargs="?", default=None, help="MCP server executable (for add)")
+    mcp_parser.add_argument("mcp_args", nargs=argparse.REMAINDER, help="additional arguments for the MCP server command")
+
     parser.add_argument("-m", "--model", default=None)
     parser.add_argument("-C", "--dir", default=None)
     parser.add_argument("-y", "--yes", action="store_true", help="auto-approve tool actions")
@@ -5499,6 +5880,8 @@ def main() -> int:
         return handle_undo_command(args.count)
     if args.command == "plugins":
         return handle_plugins_command(args)
+    if args.command == "mcp":
+        return handle_mcp_command(args)
 
     telemetry_start(command="run")
     telemetry_emit("cli_start", version=VERSION, argv=toren_telemetry.sanitize_argv(sys.argv[1:]))
