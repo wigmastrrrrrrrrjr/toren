@@ -3,7 +3,8 @@
 
 Features:
 - Full-screen Tessera TUI (alternate screen, diff renderer, mouse, pickers).
-- Grey block-"T" wordmark, amber accents, and a bottom-pinned composer.
+- Modern minimal default theme: quiet neutral palette, blue accent, compact
+  header with live phase/context, clean transcript, and bottom-pinned composer.
 - Collapsible thinking dropdown with a shimmering header.
 - A 20-tool coding library (files, search, shell, git, HTTP, SQLite, planning)
   with approval prompts and inline <|tool|> token calls.

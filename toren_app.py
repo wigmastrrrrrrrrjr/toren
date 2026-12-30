@@ -521,7 +521,7 @@ def apply_theme(name: str | None = None) -> str:
     global BAR_EMPTY, HEADING, QUOTE, THINK, BOLD_TEXT, LINK, INLINE_CODE
     global CODE, CODE_LABEL, CODE_LABEL_FILL, CODE_FILL, DETAIL, INPUT_TEXT, LOG
     global SEL_BG, SHIMMER, THINK_RAMP
-    theme = get_theme(name or "amber")
+    theme = get_theme(name or "minimal")
     TEXT = Style(fg=theme.text)
     USER_TEXT = Style(fg=theme.user_text)
     BRIGHT = Style(fg=theme.bright)
@@ -610,9 +610,9 @@ def draw_panel(
     title_style: Style | None = None,
 ) -> None:
     if border is None:
-        border = AMBER
+        border = RULE
     if title_style is None:
-        title_style = ACCENT
+        title_style = HEADING
     if w < 2 or h < 2:
         return
     screen.fill(x + 1, y + 1, w - 2, h - 2)
@@ -637,6 +637,7 @@ class TuiApp(Application):
         self.version = 0
         self.running = False
         self.status = ""
+        self.phase = "idle"
         self.cancel_event: threading.Event | None = None
         self.queued: str | None = None
         self.queue: queue.Queue = queue.Queue()
@@ -667,10 +668,10 @@ class TuiApp(Application):
         try:
             cfg = self.core.load_config()
             apply_theme(cfg.get("theme"))
-            self.state["theme"] = cfg.get("theme") or "amber"
+            self.state["theme"] = cfg.get("theme") or "minimal"
         except Exception:
-            apply_theme("amber")
-            self.state["theme"] = "amber"
+            apply_theme("minimal")
+            self.state["theme"] = "minimal"
 
         self._rebuild_history()
         if resume_error:
@@ -843,6 +844,29 @@ class TuiApp(Application):
         preview = self.core.thinking_title(text, limit=48) if text.strip() else ""
         return f"thinking: {preview}" if preview else "thinking: \u2026"
 
+    def _header_phase(self) -> tuple[str, str]:
+        """Return the current phase label and a short detail for the header."""
+        if not self.running:
+            return "", ""
+        labels = {
+            "thinking": "THINKING",
+            "writing": "WRITING",
+            "tools": "TOOLS",
+            "summarizing": "COMPACTING",
+            "working": "WORKING",
+        }
+        phase = labels.get(self.phase, "WORKING")
+        status = one_line(self.status).strip()
+        detail = status
+        low = status.lower()
+        if self.phase == "thinking" and low.startswith("thinking:"):
+            detail = status.split(":", 1)[1].strip()
+        elif self.phase == "tools" and low.startswith("preparing "):
+            detail = status[len("preparing "):]
+        if detail.lower() in ("thinking", "writing", "working"):
+            detail = ""
+        return phase, detail
+
     def _layout_lines(self, width: int) -> list[Line]:
         width = max(4, width)
         state = self.state
@@ -866,14 +890,18 @@ class TuiApp(Application):
                 lines.append(Line([]))
         for idx, entry in enumerate(self.entries):
             if isinstance(entry, UserEntry):
-                for chunk in wrap_text(entry.text, max(4, width - 2)):
-                    lines.append(
-                        Line([("\u258c ", ACCENT_PLAIN), (chunk, USER_TEXT)])
+                wrapped_user = wrap_text(entry.text, max(4, width - 4))
+                for wi, chunk in enumerate(wrapped_user):
+                    prefix = (
+                        [("  ", TEXT), ("\u203a ", ACCENT_PLAIN)]
+                        if wi == 0
+                        else [("    ", TEXT)]
                     )
+                    lines.append(Line(prefix + [(chunk, USER_TEXT)]))
                 lines.append(Line([]))
             elif isinstance(entry, AssistantEntry):
                 lines.append(
-                    Line([("\u25c6 ", AMBER), ("toren", AMBER_BOLD)])
+                    Line([("  ", TEXT), ("\u25cf ", ACCENT_PLAIN), ("toren", HEADING)])
                 )
                 for spans, fill in markdown_lines(entry.text, width):
                     lines.append(Line(spans, fill))
@@ -911,7 +939,7 @@ class TuiApp(Application):
                     suffix_width = sum(
                         text_width(text) for text, _ in suffix_spans
                     )
-                    prefix_width = 2 + text_width(arrow) + text_width("thinking: ")
+                    prefix_width = 2 + text_width(arrow) + text_width("thinking ")
                     avail = max(0, w - prefix_width - suffix_width)
                     preview = ""
                     if entry.text.strip() and avail >= 4:
@@ -919,9 +947,9 @@ class TuiApp(Application):
                         if not preview:
                             preview = truncate_cells(one_line(entry.text), avail)
                     label_spans = (
-                        shimmer_spans("thinking:", self.frame // 2)
+                        shimmer_spans("thinking", self.frame // 2)
                         if entry.active
-                        else [("thinking:", AMBER_BOLD)]
+                        else [("thinking", MUTED)]
                     )
                     spans: list[tuple[str, Style]] = [
                         ("  ", TEXT),
@@ -1037,7 +1065,7 @@ class TuiApp(Application):
                     spans: list[tuple[str, Style]] = [
                         ("  ", TEXT),
                         (icon + " ", icon_style),
-                        (title, Style(fg=220, bold=True)),
+                        (title, Style(fg=255, bold=True)),
                     ]
                     duration = (
                         max(0.0, time.monotonic() - entry.started)
@@ -1046,14 +1074,14 @@ class TuiApp(Application):
                     )
                     suffix: list[tuple[str, Style]] = []
                     if duration > 0 and (entry.status != "running" or duration >= 0.1):
-                        suffix = [("  \u00b7 ", FAINT), (format_duration(duration), MUTED)]
+                        suffix = [("  \u00b7 ", FAINT), (format_duration(duration), FAINT)]
                     suffix_w = sum(text_width(text) for text, _ in suffix)
-                    spans.extend(suffix)
                     detail = one_line(entry.detail)
                     avail = w - 6 - text_width(title) - suffix_w
                     if detail and avail > 4:
                         spans.append(("  ", TEXT))
                         spans.append((truncate_cells(detail, avail), MUTED))
+                    spans.extend(suffix)
                     return spans
 
                 has_body = bool(entry.result or entry.output.strip())
@@ -1066,7 +1094,7 @@ class TuiApp(Application):
                     )
                 )
                 if entry.status != "running" and entry.result:
-                    style = SUCCESS if entry.status == "ok" else ERROR
+                    style = MUTED if entry.status == "ok" else ERROR
                     lines.append(
                         Line([("    ", TEXT), (truncate_cells(entry.result, width - 4), style)])
                     )
@@ -1096,11 +1124,16 @@ class TuiApp(Application):
                             )
                         hidden = len(out_lines) - len(shown)
                         if hidden > 0:
+                            hint = (
+                                f"\u2026 {hidden} more line"
+                                + ("s" if hidden != 1 else "")
+                                + (" \u00b7 click to collapse" if entry.expanded else " \u00b7 click to expand")
+                            )
                             lines.append(
                                 Line(
                                     [
                                         ("    ", TEXT),
-                                        (f"\u2026 +{hidden} lines", Style(fg=240)),
+                                        (truncate_cells(hint, width - 4), FAINT),
                                     ]
                                 )
                             )
@@ -1130,8 +1163,8 @@ class TuiApp(Application):
                 def summary_header(entry=entry):
                     spans = [
                         ("  ", TEXT),
-                        (arrow, GOLD),
-                        ("Context summary", AMBER_BOLD),
+                        (arrow, FAINT),
+                        ("Context summary", MUTED),
                         (f"  \u00b7  {len(entry.text):,} chars", FAINT),
                     ]
                     return spans
@@ -1178,7 +1211,6 @@ class TuiApp(Application):
         view_h = max(1, self._view_h)
 
         def center(spans: list[tuple[str, Style]]) -> Line:
-            # Truncate over-wide rows so narrow terminals stay clean.
             clipped: list[tuple[str, Style]] = []
             used = 0
             for text, style in spans:
@@ -1195,21 +1227,11 @@ class TuiApp(Application):
             pad = max(0, (width - total) // 2)
             return Line([(" " * pad, TEXT)] + clipped)
 
-        logo = [
-            "".join("\u2588" if bit == "1" else " " for bit in bits)
-            for bits in self.core.LOGO_BITS
-        ]
-        logo_w = max(text_width(row) for row in logo)
-        show_logo = view_h >= 16 and width >= logo_w + 2
-        if show_logo:
-            for row in logo:
-                pad = max(0, (width - logo_w) // 2)
-                lines.append(Line([(" " * pad, TEXT), (row, LOGO)]))
+        if view_h >= 15:
             lines.append(Line([]))
-
-        lines.append(
-            center([("\u25c6  ", AMBER), ("toren", ACCENT), (" cli", AMBER)])
-        )
+            lines.append(center([("\u25c6", ACCENT_PLAIN)]))
+            lines.append(Line([]))
+        lines.append(center([("toren", Style(fg=255, bold=True))]))
         subtitle = truncate_cells(
             f"{self.state.get('model', '')}  \u00b7  {self._display_cwd()}",
             max(4, width - 2),
@@ -1217,50 +1239,50 @@ class TuiApp(Application):
         lines.append(center([(subtitle, MUTED)]))
         lines.append(Line([]))
 
-        if view_h < 6:
+        if view_h < 7:
             return lines
 
+        lines.append(center([("What are we building?", TEXT)]))
+        lines.append(Line([]))
+
         tips = [
-            ("enter", "send message"),
+            ("enter", "send"),
             ("ctrl+j", "new line"),
-            ("ctrl+t", "toggle thinking"),
-            ("\u2191\u2193 / wheel", "scroll transcript"),
-            ("/sessions", "browse saved chats"),
+            ("ctrl+t", "thinking"),
+            ("ctrl+o", "tool output"),
             ("/model", "switch model"),
-            ("/help", "commands & keys"),
-            ("esc", "cancel current turn"),
+            ("/sessions", "resume chat"),
+            ("/help", "all commands"),
+            ("esc", "cancel turn"),
         ]
+        if view_h < 12:
+            tips = tips[:4]
         key_w = max(text_width(k) for k, _ in tips)
         items = []
         for key, desc in tips:
             items.append(
                 [
-                    (pad_cells(key, key_w), AMBER_BOLD),
+                    (pad_cells(key, key_w), Style(fg=255, bold=True)),
                     ("  ", TEXT),
                     (desc, MUTED),
                 ]
             )
-        item_w = max(
-            sum(text_width(t) for t, _ in spans) for spans in items
-        )
+        item_w = max(sum(text_width(t) for t, _ in spans) for spans in items)
         columns = 2 if width >= item_w * 2 + 6 else 1
         if item_w > width:
-            # Very narrow screens: show only the key names.
-            items = [[(pad_cells(key, key_w), AMBER_BOLD)] for key, _ in tips]
+            items = [[(pad_cells(key, key_w), Style(fg=255, bold=True))] for key, _ in tips]
             item_w = key_w
             columns = 4 if width >= key_w * 4 + 9 else (2 if width >= key_w * 2 + 3 else 1)
         total_tip_rows = (len(items) + columns - 1) // columns
-        footer_wanted = show_logo or view_h >= 10
-        reserved = (2 if footer_wanted else 0) + 1  # trailing spacer row
-        room = max(0, view_h - len(lines) - reserved)
+        reserved = 2 if view_h >= 10 else 0
+        room = max(0, view_h - len(lines) - reserved - 1)
         rows = min(total_tip_rows, room)
         if rows <= 0:
             while lines and not lines[-1].spans:
                 lines.pop()
             return lines
-        # When height is tight, keep the most useful tips (the first `rows`).
         shown_count = min(len(items), rows * columns)
-        row_total = columns * item_w + (columns - 1) * 4
+        row_total = columns * item_w + (columns - 1) * 5
         pad = max(0, (width - row_total) // 2)
         for r in range(rows):
             row_spans: list[tuple[str, Style]] = []
@@ -1273,13 +1295,11 @@ class TuiApp(Application):
                 row_spans.extend(spans)
                 row_spans.append((" " * max(0, item_w - used), TEXT))
                 if c < columns - 1:
-                    row_spans.append(("    ", TEXT))
+                    row_spans.append(("     ", TEXT))
             lines.append(Line([(" " * pad, TEXT)] + row_spans))
-        if footer_wanted:
+        if view_h >= 10:
             lines.append(Line([]))
-            lines.append(
-                center([("/help for all commands and keybindings", FAINT)])
-            )
+            lines.append(center([("type / for commands", FAINT)]))
         return lines
 
     # ------------------------------------------------------------------
@@ -1357,103 +1377,85 @@ class TuiApp(Application):
         avail = max(1, content_cols - 4)
         model = str(state.get("model") or "")
         ctx_left = int(state.get("context", 100))
-        used_pct = max(0, min(100, 100 - ctx_left))
+        ctx_used = max(0, min(100, 100 - ctx_left))
 
         right: list[tuple[str, Style]] = []
         if not self.follow and self._total_lines > self._view_h:
             hidden = max(0, self._total_lines - self._view_h - self._scroll_now)
             if hidden:
-                right.extend([("\u2191 ", WARN), (f"{hidden} below", WARN), ("   ", TEXT)])
-        if avail >= 40:
-            if model and avail >= 54:
-                right.append((truncate_cells(model, 24), AMBER))
-                right.append(("   ", TEXT))
-            bar_w = 8
-            filled = int(round(used_pct * bar_w / 100))
-            bar_style = (
-                ACCENT_PLAIN if used_pct < 75 else (WARN if used_pct < 92 else ERROR)
-            )
-            right.append(("\u2588" * filled, bar_style))
-            right.append(("\u2591" * (bar_w - filled), BAR_EMPTY))
-            label = f" {ctx_left}% left" if avail >= 48 else f" {ctx_left}%"
-            right.append((label, MUTED if ctx_left > 20 else WARN))
+                right.extend([("\u2191 ", WARN), (f"{hidden} below", WARN), ("  \u00b7  ", FAINT)])
+        if avail >= 42 and model:
+            model_label = model.rsplit("/", 1)[-1] if "/" in model else model
+            right.append((truncate_cells(model_label, 30), MUTED))
+            right.append(("  \u00b7  ", FAINT))
+        if avail >= 28:
+            ctx_style = WARN if ctx_left <= 20 else MUTED
+            ctx_label = f"ctx {ctx_left}% left" if avail >= 54 else f"ctx {ctx_left}%"
+            right.append((ctx_label, ctx_style))
         quota = state.get("quota") or {}
         binding = self.core.quota_binding(quota)
-        if binding and avail >= 66:
+        if binding and avail >= 62:
             window, q_entry = binding
             q_limit = int(q_entry.get("limit") or 0)
             q_remaining = int(q_entry.get("remaining") or 0)
-            q_used = int(q_entry.get("used") or 0)
-            q_pct = max(0, min(100, int(round(q_used * 100 / q_limit)))) if q_limit else 0
-            q_bar_w = 6
-            q_filled = int(round(q_pct * q_bar_w / 100))
-            q_style = ACCENT_PLAIN if q_pct < 75 else (WARN if q_pct < 92 else ERROR)
-            right.append(("   ", TEXT))
-            right.append(("\u2588" * q_filled, q_style))
-            right.append(("\u2591" * (q_bar_w - q_filled), BAR_EMPTY))
             suffix = "hr" if window == "hourly" else ("mo" if window == "monthly" else "")
-            label = f" {q_remaining:,} {suffix} left".replace("  ", " ")
-            right.append((label, MUTED if q_remaining > q_limit * 0.25 else WARN))
-        elif binding:
-            window, q_entry = binding
-            q_limit = int(q_entry.get("limit") or 0)
-            q_remaining = int(q_entry.get("remaining") or 0)
-            suffix = "h" if window == "hourly" else ("m" if window == "monthly" else "")
-            right.append((f"Q:{q_remaining:,}/{q_limit:,}{suffix}", MUTED if q_remaining > q_limit * 0.25 else WARN))
+            q_style = WARN if q_limit and q_remaining <= q_limit * 0.25 else MUTED
+            right.append(("  \u00b7  ", FAINT))
+            right.append((f"{q_remaining:,} {suffix} left".strip(), q_style))
         rw = sum(text_width(t) for t, _ in right)
         budget = max(0, avail - rw - 2)
 
         left: list[tuple[str, Style]] = []
-        base = [("\u25c6 ", AMBER_DIM), ("toren", ACCENT)]
-        base_w = 7
-        if budget >= base_w:
-            left.extend(base)
-            used = base_w
+        brand = [("\u25c6 ", ACCENT_PLAIN), ("toren", HEADING)]
+        brand_w = text_width("\u25c6 toren")
+        if budget >= brand_w:
+            left.extend(brand)
+            used = brand_w
         else:
-            left.append((truncate_cells("\u25c6 toren", budget), ACCENT))
-            used = min(budget, base_w)
+            left.append((truncate_cells("\u25c6 toren", budget), HEADING))
+            used = min(budget, brand_w)
 
-        if self.running and budget - used > 6:
-            status = self.status or "working"
-            icon = SPINNER[self.frame % len(SPINNER)]
-            room = budget - used
-            if room >= 4 + text_width(status) + 2:
-                left.extend(
-                    [
-                        ("  \u00b7  ", FAINT),
-                        (icon + " ", ACCENT_PLAIN),
-                        (status, AMBER),
-                    ]
-                )
-                used += 7 + text_width(status)
-            elif room > 8:
-                left.extend(
-                    [
-                        ("  \u00b7  ", FAINT),
-                        (icon + " ", ACCENT_PLAIN),
-                        (truncate_cells(status, room - 7), AMBER),
-                    ]
-                )
-                used = budget
         title = one_line(state.get("session", {}).get("title") or "")
-        if title and budget - used > 8:
-            prefix = "  \u00b7  "
+        if title and not self.running and budget - used > 8:
+            prefix = "  /  "
             room = budget - used - text_width(prefix)
-            if room > 4:
+            if room >= 4:
+                left.extend([(prefix, FAINT), (truncate_cells(title, room), MUTED)])
+                used += text_width(prefix) + min(room, text_width(title))
+
+        if self.running and budget - used > 9:
+            phase, detail = self._header_phase()
+            sep = "  \u00b7  "
+            room = budget - used - text_width(sep) - 2
+            if room >= text_width(phase):
                 left.extend(
-                    [("  \u00b7  ", FAINT), (truncate_cells(title, room), MUTED)]
+                    [
+                        (sep, FAINT),
+                        ("\u25cf ", ACCENT_PLAIN),
+                        (phase, ACCENT),
+                    ]
                 )
+                used += text_width(sep) + 2 + text_width(phase)
+                detail_room = budget - used - 2
+                if detail and detail_room >= 6:
+                    left.extend(
+                        [("  ", TEXT), (truncate_cells(detail, detail_room), MUTED)]
+                    )
+            else:
+                left.append((sep, FAINT))
+                left.append((truncate_cells(phase or "WORKING", max(1, budget - used - text_width(sep))), ACCENT))
 
         screen.put_spans(x0 + 2, 0, left, max(1, budget))
-        screen.put_spans(x0 + content_cols - 2 - rw, 0, right, max(1, avail))
-        screen.hline(0, 1, cols, RULE)
+        if right:
+            screen.put_spans(x0 + content_cols - 2 - rw, 0, right, max(1, avail))
+        screen.hline(x0, 1, content_cols, RULE)
 
     def _draw_composer(self, screen: Screen, lay: dict) -> None:
         box_x = lay["box_x"]
         box_w = lay["box_w"]
         top = lay["top_y"]
         visible = lay["visible"]
-        border = GOLD if self.running else AMBER
+        border = ACCENT_PLAIN if self.running else RULE
         screen.put(
             box_x, top, "\u256d" + "\u2500" * (box_w - 2) + "\u256e", border, box_w
         )
@@ -1469,9 +1471,9 @@ class TuiApp(Application):
                     if self.running
                     else "Ask Toren to do anything\u2026"
                 )
-                spans = [("\u203a ", ACCENT), (truncate_cells(ph, lay["text_w"]), FAINT)]
+                spans = [("\u203a ", ACCENT_PLAIN), (truncate_cells(ph, lay["text_w"]), MUTED)]
             elif li == 0:
-                spans = [("\u203a ", ACCENT), (ltext, INPUT_TEXT)]
+                spans = [("\u203a ", ACCENT_PLAIN), (ltext, INPUT_TEXT)]
             else:
                 spans = [("  ", TEXT), (ltext, INPUT_TEXT)]
             screen.put_spans(box_x + 2, y, spans, box_w - 4)
@@ -1487,37 +1489,38 @@ class TuiApp(Application):
         box_x = lay["box_x"]
         box_w = lay["box_w"]
         y = lay["top_y"] + lay["visible"] + 2
+        if y >= screen.rows:
+            return
         avail = max(1, box_w - 2)
         cwd = self._display_cwd()
         sid = str(self.state.get("session", {}).get("id") or "")
         right: list[tuple[str, Style]] = []
-        if avail >= 44:
-            right.append((truncate_cells(cwd, max(8, min(30, avail // 2 - 10))), MUTED))
-            if sid and avail >= 78:
-                right.extend([("  \u00b7  ", FAINT), (sid, FAINT)])
-        elif avail >= 22:
+        if avail >= 48:
+            right.append((truncate_cells(cwd, max(8, min(32, avail // 2 - 10))), FAINT))
+        elif avail >= 24:
             right.append((truncate_cells(cwd, max(6, avail // 3)), FAINT))
         rw = sum(text_width(t) for t, _ in right)
 
+        key_style = Style(fg=255, bold=True)
         if self.queued is not None:
             hints: list[tuple[str, Style]] = [
-                ("queued \u203a ", AMBER),
+                ("queued \u203a ", ACCENT_PLAIN),
                 (truncate_cells(one_line(self.queued), 48), MUTED),
                 ("  \u00b7  esc cancels", FAINT),
             ]
         else:
             if self.running:
                 groups = [
-                    [("esc ", AMBER), ("cancel", MUTED)],
-                    [("  \u00b7  ", FAINT), ("enter ", AMBER), ("queue", MUTED)],
-                    [("  \u00b7  ", FAINT), ("ctrl+t ", AMBER), ("thinking", MUTED)],
+                    [("esc ", key_style), ("cancel", MUTED)],
+                    [("  \u00b7  ", FAINT), ("enter ", key_style), ("queue", MUTED)],
+                    [("  \u00b7  ", FAINT), ("ctrl+t ", key_style), ("thinking", MUTED)],
                 ]
             else:
                 groups = [
-                    [("enter ", AMBER), ("send", MUTED)],
-                    [("  \u00b7  ", FAINT), ("ctrl+j ", AMBER), ("newline", MUTED)],
-                    [("  \u00b7  ", FAINT), ("/ ", AMBER), ("commands", MUTED)],
-                    [("  \u00b7  ", FAINT), ("ctrl+t ", AMBER), ("thinking", MUTED)],
+                    [("enter ", key_style), ("send", MUTED)],
+                    [("  \u00b7  ", FAINT), ("ctrl+j ", key_style), ("newline", MUTED)],
+                    [("  \u00b7  ", FAINT), ("/ ", key_style), ("commands", MUTED)],
+                    [("  \u00b7  ", FAINT), ("ctrl+t ", key_style), ("thinking", MUTED)],
                 ]
             budget = max(1, avail - rw - 2)
             hints = []
@@ -1532,16 +1535,7 @@ class TuiApp(Application):
         screen.put_spans(box_x + 1, y, hints, budget)
         if right:
             screen.put_spans(box_x + box_w - 1 - rw, y, right, rw)
-        # TOS link at bottom row
-        tos_y = y + 1
         self._tos_hit = None
-        if tos_y < screen.rows:
-            tos_text = "By using Toren you accept the Terms of Service"
-            tw = text_width(tos_text)
-            tx = box_x + max(0, (box_w - tw) // 2)
-            if tx + tw <= box_x + box_w:
-                screen.put_spans(tx, tos_y, [(tos_text, AMBER_DIM)], tw)
-                self._tos_hit = (tos_y, tx, tx + tw)
 
     def _palette_items(self) -> list[tuple[str, str, str]]:
         text = self.input_text
@@ -1573,7 +1567,7 @@ class TuiApp(Application):
             start = self.palette_index - visible + 1
         x = lay["box_x"]
         y = max(2, lay["top_y"] - height)
-        draw_panel(screen, x, y, width, height, AMBER)
+        draw_panel(screen, x, y, width, height, RULE)
         for slot in range(visible):
             i = start + slot
             if i >= len(items):
@@ -1588,11 +1582,11 @@ class TuiApp(Application):
                 desc_style = on_bg(MUTED, SEL_BG)
             else:
                 mark_style = FAINT
-                cmd_style = AMBER
+                cmd_style = HEADING
                 desc_style = FAINT
             desc_room = max(1, width - 4 - 2 - 12 - 1)
             spans = [
-                ("\u25b8 " if selected else "  ", mark_style),
+                ("\u203a " if selected else "  ", mark_style),
                 (pad_cells(cmd, 12), cmd_style),
                 (" ", desc_style),
                 (truncate_cells(desc, desc_room), desc_style),
@@ -1667,7 +1661,7 @@ class TuiApp(Application):
         h = 6 + min(4, len(label_lines))
         x = max(0, (cols - w) // 2)
         y = max(0, (rows - h) // 2)
-        draw_panel(screen, x, y, w, h, AMBER, title, ACCENT)
+        draw_panel(screen, x, y, w, h, RULE, title, HEADING)
         row = y + 1
         for line in label_lines[:4]:
             screen.put(x + 2, row, truncate_cells(line, inner), MUTED, inner)
@@ -1697,14 +1691,14 @@ class TuiApp(Application):
             max_vis = max(1, max_h - 5)
             count = max(1, min(7, max_vis, total if total else 3))
             h = min(rows, 5 + count)
-            title = "Model"
+            title = "Models"
         elif mode == "providers":
             w = min(cols, max(24, min(96, cols - 4)))
             max_h = rows if rows < 9 else rows - 2
             max_vis = max(1, (max_h - 5) // 2)
             count = max(1, min(8, max_vis, total if total else 3))
             h = min(rows, 5 + count * 2)
-            title = "Provider"
+            title = "Providers"
         else:
             w = min(cols, max(24, min(88, cols - 4)))
             max_h = rows if rows < 9 else rows - 2
@@ -1716,7 +1710,7 @@ class TuiApp(Application):
             title = "Delete session" if ov.get("delete_mode") else "Sessions"
         x = max(0, (cols - w) // 2)
         y = max(0, (rows - h) // 2)
-        draw_panel(screen, x, y, w, h, AMBER, title, ACCENT)
+        draw_panel(screen, x, y, w, h, RULE, title, HEADING)
 
         query = ov.get("query", "")
         max_q = max(4, w - 4 - 10)
@@ -1725,14 +1719,14 @@ class TuiApp(Application):
             screen.put_spans(
                 x + 2,
                 y + 1,
-                [("search  ", AMBER_DIM), (shown_q, TEXT), ("\u258c", ACCENT)],
+                [("search  ", MUTED), (shown_q, TEXT), ("\u258c", ACCENT_PLAIN)],
                 w - 4,
             )
         else:
             screen.put_spans(
                 x + 2,
                 y + 1,
-                [("search  ", AMBER_DIM), ("\u258c ", ACCENT), ("type to filter", FAINT)],
+                [("search  ", MUTED), ("\u258c ", ACCENT_PLAIN), ("type to filter", FAINT)],
                 w - 4,
             )
         screen.hline(x + 2, y + 2, w - 4, RULE)
@@ -1808,11 +1802,22 @@ class TuiApp(Application):
                     age = self.core.human_age(sess.get("updated"))
                     sid = str(sess.get("id") or "?")
                     cwd_name = os.path.basename(str(sess.get("cwd") or "").rstrip("/"))
-                    count = len(sess.get("history") or [])
+                    history_items = sess.get("history") or []
+                    msg_count = sum(
+                        1
+                        for item_hist in history_items
+                        if isinstance(item_hist, dict)
+                        and item_hist.get("type") == "message"
+                    )
+                    model_name = str(sess.get("model") or "").split("/")[-1]
+                    if len(model_name) > 22:
+                        model_name = model_name[:21] + "\u2026"
                     parts = [sid, age]
                     if cwd_name:
                         parts.append(cwd_name)
-                    parts.append(f"{count} items")
+                    parts.append(f"{msg_count} msg" + ("s" if msg_count != 1 else ""))
+                    if model_name:
+                        parts.append(model_name)
                     meta = truncate_cells("  ·  ".join(parts), max(6, w - 6))
                 screen.put_spans(x + 4, row2, [(meta, meta_style)], w - 6)
         else:
@@ -1906,13 +1911,13 @@ class TuiApp(Application):
             h = rows
         x = max(0, (cols - w) // 2)
         y = max(0, (rows - h) // 2)
-        draw_panel(screen, x, y, w, h, AMBER, f"approve {req.name}", ACCENT)
+        draw_panel(screen, x, y, w, h, RULE, "Approve tool", HEADING)
         screen.put_spans(
             x + 2,
             y + 1,
             [
-                ("tool ", AMBER_DIM),
-                (req.name, ACCENT),
+                ("\u25cf ", ACCENT_PLAIN),
+                (truncate_cells(req.name, max(8, w - 28)), HEADING),
                 ("  requests permission", MUTED),
             ],
             w - 4,
@@ -1922,35 +1927,38 @@ class TuiApp(Application):
                 x + 3, y + 2 + i, line_spans, max(1, w - 6)
             )
         options = [
-            ("Allow once", "once"),
-            ("Allow always  \u00b7  auto-approve tools this session", "always"),
-            ("Deny", "deny"),
+            ("Allow once", "once", "y"),
+            ("Allow for this session", "always", "a"),
+            ("Deny", "deny", "n"),
         ]
         selected = ov.get("selected", 0)
-        for i, (label, value) in enumerate(options):
+        for i, (label, value, key) in enumerate(options):
             row = y + 3 + d + i
             sel = i == selected
             if sel:
                 screen.fill(x + 1, row, w - 2, 1, " ", Style(bg=SEL_BG))
                 mark_style = on_bg(ACCENT_PLAIN, SEL_BG)
-                label_style = on_bg(ERROR if value == "deny" else ACCENT, SEL_BG)
+                label_style = on_bg(ERROR if value == "deny" else HEADING, SEL_BG)
+                key_style = on_bg(FAINT, SEL_BG)
             else:
                 mark_style = FAINT
                 label_style = MUTED if value == "deny" else TEXT
+                key_style = FAINT
             spans = [
-                ("\u25b8 " if sel else "  ", mark_style),
-                (truncate_cells(label, max(4, w - 8)), label_style),
+                ("\u203a " if sel else "  ", mark_style),
+                (truncate_cells(label, max(4, w - 12)), label_style),
             ]
             self._overlay_hits[row] = ("approval", i)
-            screen.put_spans(x + 4, row, spans, w - 8)
+            screen.put_spans(x + 4, row, spans, w - 12)
+            screen.put(x + w - 5, row, key, key_style, 1)
         screen.put_spans(
             x + 2,
             y + 6 + d,
             [
                 (
                     truncate_cells(
-                        "\u2191\u2193 move \u00b7 enter choose \u00b7 y allow \u00b7 a always"
-                        " \u00b7 n deny \u00b7 esc",
+                        "\u2191\u2193 move  \u00b7  enter choose  \u00b7  y allow  \u00b7  a always"
+                        "  \u00b7  n deny  \u00b7  esc",
                         w - 4,
                     ),
                     FAINT,
@@ -1965,11 +1973,11 @@ class TuiApp(Application):
         def section(name: str) -> None:
             if lines:
                 lines.append([])
-            lines.append([(name.upper(), AMBER_BOLD)])
+            lines.append([(name.upper(), MUTED)])
 
         def row(key: str, desc: str, key_w: int = 22) -> None:
             lines.append(
-                [("  " + pad_cells(key, key_w), ACCENT_PLAIN), (desc, MUTED)]
+                [("  " + pad_cells(key, key_w), HEADING), (desc, MUTED)]
             )
 
         section("keys")
@@ -2002,14 +2010,14 @@ class TuiApp(Application):
     def _draw_help(self, screen: Screen, ov: dict) -> None:
         cols, rows = screen.cols, screen.rows
         lines = self._help_lines()
-        w = min(cols, max(24, min(84, cols - 4)))
+        w = min(cols, max(24, min(90, cols - 4)))
         max_inner = max(1, min(len(lines), rows - 5))
         h = max_inner + 3
         x = max(0, (cols - w) // 2)
         y = max(0, (rows - h) // 2)
         scroll = max(0, min(ov.get("scroll", 0), max(0, len(lines) - max_inner)))
         ov["scroll"] = scroll
-        draw_panel(screen, x, y, w, h, AMBER, "commands & keys", ACCENT)
+        draw_panel(screen, x, y, w, h, RULE, "Help", HEADING)
         for i in range(max_inner):
             spans = lines[scroll + i]
             if spans:
@@ -3290,6 +3298,7 @@ class TuiApp(Application):
         self.version += 1
         self.ensure_bottom()
         self.running = True
+        self.phase = "thinking"
         self.status = self._thinking_status()
         self._active_thinking = None
         self._active_assistant = None
@@ -3368,6 +3377,7 @@ class TuiApp(Application):
             self._prompt_account_password(mode, email)
             return
         self.running = True
+        self.phase = "working"
         self.status = (
             "creating Toren AI account"
             if mode == "signup"
@@ -3441,6 +3451,7 @@ class TuiApp(Application):
         from toren_auth import login_puter
 
         self.running = True
+        self.phase = "working"
         self.status = "opening Puter login in your browser"
         self._active_thinking = None
         self._active_assistant = None
@@ -3471,6 +3482,7 @@ class TuiApp(Application):
 
     def _start_compact(self, extra: str) -> None:
         self.running = True
+        self.phase = "summarizing"
         self.status = "compacting conversation"
         self._active_thinking = None
         self._active_assistant = None
@@ -3610,6 +3622,7 @@ class TuiApp(Application):
                 self._append(InfoEntry(detail, "error"))
             return
         if kind == "thinking_start":
+            self.phase = "thinking"
             self._active_assistant = None
             entry = ThinkingEntry(active=True)
             self._active_thinking = entry
@@ -3620,6 +3633,7 @@ class TuiApp(Application):
             delta = str(item[1])
             if not delta:
                 return
+            self.phase = "thinking"
             if self._active_thinking is None or not self._active_thinking.active:
                 self._active_thinking = ThinkingEntry(active=True)
                 self._append(self._active_thinking)
@@ -3634,6 +3648,7 @@ class TuiApp(Application):
             delta = str(item[1])
             if not delta:
                 return
+            self.phase = "writing"
             self._finish_thinking()
             if self._active_assistant is None:
                 self._active_assistant = AssistantEntry()
@@ -3644,9 +3659,11 @@ class TuiApp(Application):
             return
         if kind == "preparing":
             name = str(item[1])
+            self.phase = "tools"
             self.status = self.core.preparing_label(name)
             return
         if kind == "tool_start":
+            self.phase = "tools"
             self._finish_thinking()
             self._active_assistant = None
             name, detail = str(item[1]), str(item[2])
@@ -3663,6 +3680,7 @@ class TuiApp(Application):
                 entry.result = detail
                 entry.elapsed = max(0.0, time.monotonic() - entry.started)
             self.version += 1
+            self.phase = "thinking"
             self.status = self._thinking_status()
             return
         if kind == "tool_output":
@@ -3675,6 +3693,7 @@ class TuiApp(Application):
             self._active_assistant = None
             self._append(InfoEntry("turn cancelled", "warn"))
             self.status = ""
+            self.phase = "idle"
             return
         if kind == "error":
             self._finish_thinking()
@@ -3685,6 +3704,7 @@ class TuiApp(Application):
             for line in lines[1:8]:
                 self._append(InfoEntry(line[:240], "warn"))
             self.status = ""
+            self.phase = "idle"
             return
         if kind == "approval":
             self.overlay = {
@@ -3794,6 +3814,7 @@ class TuiApp(Application):
         self.running = False
         self.cancel_event = None
         self.status = ""
+        self.phase = "idle"
         self.version += 1
         if self._compacting:
             self._compacting = False

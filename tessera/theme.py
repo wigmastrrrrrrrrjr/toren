@@ -60,6 +60,47 @@ def _theme(name: str, label: str, **values) -> Theme:
 
 
 THEMES: dict[str, Theme] = {
+    "minimal": _theme(
+        "minimal",
+        "Minimal (default)",
+        text=252,
+        user_text=255,
+        bright=255,
+        muted=245,
+        faint=240,
+        rule=238,
+        accent=110,
+        accent_plain=110,
+        amber=110,
+        amber_dim=67,
+        amber_bold=153,
+        gold=239,
+        logo=240,
+        success=114,
+        error=203,
+        warn=215,
+        heading=255,
+        quote=245,
+        think=242,
+        bold_text=255,
+        link=110,
+        inline_code_fg=250,
+        inline_code_bg=236,
+        code_fg=252,
+        code_bg=235,
+        code_label_fg=110,
+        code_label_bg=236,
+        detail=252,
+        input_text=255,
+        log=244,
+        select_bg=237,
+        bar_empty=238,
+        shimmer=(153, 117, 110, 75),
+        think_ramp=(153, 117, 110, 75, 245, 245, 245),
+        doc_fg=(226, 230, 236),
+        doc_accent=(110, 168, 254),
+        doc_muted=(140, 148, 160),
+    ),
     "amber": _theme("amber", "Amber (default)"),
     "ocean": _theme(
         "ocean",
@@ -311,7 +352,9 @@ THEMES: dict[str, Theme] = {
 }
 
 THEME_ALIASES = {
-    "default": "amber",
+    "default": "minimal",
+    "modern": "minimal",
+    "clean": "minimal",
     "warm": "amber",
     "gold": "amber",
     "blue": "ocean",
@@ -331,10 +374,10 @@ def theme_names() -> list[str]:
 def resolve_theme_name(name: object) -> str:
     key = str(name or "").strip().lower()
     key = THEME_ALIASES.get(key, key)
-    return key if key in THEMES else "amber"
+    return key if key in THEMES else "minimal"
 
 
-def get_theme(name: object = "amber") -> Theme:
+def get_theme(name: object = "minimal") -> Theme:
     return THEMES[resolve_theme_name(name)]
 
 

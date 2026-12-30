@@ -271,6 +271,7 @@ Keys:
 
 Toren v2 ships a dependency-free terminal UI engine (`tessera`) and workspace tools:
 
+- The default `minimal` TUI theme uses a quiet neutral palette, a restrained blue accent, a compact header with live phase and context readouts, cleaner transcript spacing, refined tool cards with elapsed timers, and a bottom-pinned composer. Run `toren theme set amber` (or `ocean`, `forest`, `sakura`, `matrix`, `mono`, `paper`) for another palette.
 - `toren theme [list|set|current] [name]` selects a TUI theme and saves it in config.
 - `toren view FILE|URL|-` renders HTML and CSS in the terminal. Use `--ansi` for styled output, `--dump` for plain text, and `--width`, `--height`, or `--theme` to control layout. It supports local files, HTTP(S) URLs, stdin (`-`), or raw HTML.
 - `toren dashboard` renders a workspace dashboard. Use `--dump` or `--ansi` for non-interactive output.

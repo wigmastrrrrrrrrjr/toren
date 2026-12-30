@@ -107,7 +107,7 @@ def resolve_theme(core: Any = None, theme: str | None = None) -> str:
                 return get_theme(cfg.get("theme")).name
         except Exception:
             pass
-    return "amber"
+    return "minimal"
 
 
 def render_target(
