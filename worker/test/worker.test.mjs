@@ -341,7 +341,7 @@ function reservationEstimate(body) {
   const raw = JSON.stringify(body);
   const completion = Number(body.max_tokens || body.max_completion_tokens || body.max_output_tokens);
   const estimate = Math.ceil(raw.length / 4) + (Number.isFinite(completion) && completion > 0 ? Math.min(200000, Math.floor(completion)) : 2048);
-  return Math.max(1, Math.min(200000, estimate));
+  return Math.max(1, estimate);
 }
 
 test("hourly limit returns 429 hourly_token_limit before exceeding the reservation", async () => {
@@ -1184,4 +1184,96 @@ test("settling a reservation across an hour or month rollover keeps current usag
   });
   assert.equal(nextMonth.hourlyUsed, 50);
   assert.equal(nextMonth.monthlyUsed, 50);
+});
+
+test("CORS ignores wildcard and null origins while allowing exact origins", async () => {
+  const wildcard = makeEnv({ ALLOWED_ORIGIN: "*" });
+  const wildcardResult = await call(wildcard, "GET", "/health", {
+    headers: { origin: "https://evil.example" },
+  });
+  assert.equal(wildcardResult.response.headers.get("access-control-allow-origin"), null);
+
+  const exact = makeEnv({ ALLOWED_ORIGIN: "https://app.example, https://other.example" });
+  const allowed = await call(exact, "GET", "/health", {
+    headers: { origin: "https://app.example" },
+  });
+  assert.equal(allowed.response.headers.get("access-control-allow-origin"), "https://app.example");
+  const denied = await call(exact, "GET", "/health", {
+    headers: { origin: "https://evil.example" },
+  });
+  assert.equal(denied.response.headers.get("access-control-allow-origin"), null);
+  const nullOrigin = await call(exact, "GET", "/health", {
+    headers: { origin: "null" },
+  });
+  assert.equal(nullOrigin.response.headers.get("access-control-allow-origin"), null);
+});
+
+test("client-supplied X-Forwarded-For cannot bypass per-IP rate limits", async () => {
+  const env = makeEnv({ ACCOUNTS: true });
+  for (let i = 0; i < 10; i += 1) {
+    const result = await call(env, "POST", "/auth/signup", {
+      headers: { "x-forwarded-for": `203.0.113.${i + 1}` },
+      body: { email: `spoof${i}@example.test`, password: "short" },
+    });
+    assert.equal(result.response.status, 400);
+  }
+  const blocked = await call(env, "POST", "/auth/signup", {
+    headers: { "x-forwarded-for": "203.0.113.200" },
+    body: { email: "spoof-final@example.test", password: "short" },
+  });
+  assert.equal(blocked.response.status, 429);
+});
+
+test("upstream redirects are rejected without leaking the upstream key", async () => {
+  const env = makeEnv();
+  const created = await signup(env);
+  const mockedFetch = globalThis.fetch;
+  const calls = [];
+  globalThis.fetch = async (url, init = {}) => {
+    calls.push({ url: String(url), headers: new Headers(init.headers || {}), redirect: init.redirect });
+    if (String(url).startsWith("https://upstream.test/v1/chat/completions")) {
+      return new Response(null, {
+        status: 302,
+        headers: { location: "https://evil.example/steal" },
+      });
+    }
+    return mockedFetch(url, init);
+  };
+  const result = await call(env, "POST", "/v1/chat/completions", {
+    token: created.token,
+    body: { model: FREE_MODEL, messages: [{ role: "user", content: "hi" }], max_tokens: 5 },
+  });
+  assert.equal(result.response.status, 502);
+  assert.match(result.data.error.message, /redirects are not allowed/);
+  const chatCalls = calls.filter((item) => item.url.includes("/v1/chat/completions"));
+  assert.equal(chatCalls.length, 1);
+  assert.equal(chatCalls[0].headers.get("authorization"), "Bearer upstream-test-key");
+  assert.equal(chatCalls[0].redirect, "manual");
+  assert.equal(calls.some((item) => item.url.startsWith("https://evil.example")), false);
+  globalThis.fetch = mockedFetch;
+  const me = await call(env, "GET", "/auth/me", { token: created.token });
+  assert.equal(me.data.usage.hourly.used, 0);
+});
+
+test("large prompts reserve their full estimated token cost", async () => {
+  const largeBody = {
+    model: FREE_MODEL,
+    messages: [{ role: "user", content: "x".repeat(900000) }],
+    max_tokens: 5,
+  };
+  const estimate = reservationEstimate(largeBody);
+  assert.ok(estimate > 200000);
+  const env = makeEnv({
+    HOURLY_TOKEN_LIMIT: String(200000),
+    MONTHLY_TOKEN_LIMIT: String(1000000),
+  });
+  const created = await signup(env);
+  upstreamRequests = [];
+  const result = await call(env, "POST", "/v1/chat/completions", {
+    token: created.token,
+    body: largeBody,
+  });
+  assert.equal(result.response.status, 429);
+  assert.equal(result.data.error.code, "hourly_token_limit");
+  assert.equal(upstreamRequests.length, 0);
 });

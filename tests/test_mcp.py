@@ -9,16 +9,13 @@ import os
 import subprocess
 import sys
 import tempfile
-import threading
-import time
 import unittest
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
-SERVER = str(Path(__file__).resolve().parent.parent / "toren_mcp.py")
-TEST_SERVER = "/tmp/opencode/mcp_test_server.py"
+TEST_SERVER = str(Path(__file__).resolve().parent / "mcp_test_server.py")
 
 
 def load_toren():
@@ -34,66 +31,32 @@ def load_toren():
     return module
 
 
-class _MCPServerProcess:
-    def __init__(self, command, args=(), env=None, cwd=None):
-        e = dict(os.environ)
-        if env:
-            e.update(env)
-        self.proc = subprocess.Popen(
-            [command, *args], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE, cwd=cwd, env=e,
-        )
-        self._buf = b""
-        self._lock = threading.Lock()
-        self._responses = {}
-        self._reader = threading.Thread(target=self._read, daemon=True)
-        self._reader.start()
+class _IsolatedConfig:
+    def __init__(self, toren):
+        self.toren = toren
+        self.tmp = tempfile.TemporaryDirectory()
+        self.path = os.path.join(self.tmp.name, "config.json")
+        self.old_path = toren.CONFIG_PATH
 
-    def _read(self):
-        while True:
-            line = self.proc.stdout.readline()
-            if not line:
-                break
-            if line.lower().startswith(b"content-length:"):
-                n = int(line.split(b":", 1)[1])
-            elif line == b"\r\n":
-                break
-        body = self.proc.stdout.read(n)
-        msg = json.loads(body.decode("utf-8"))
-        with self._lock:
-            mid = msg.get("id")
-            if mid is not None:
-                self._responses[mid] = msg
+    def __enter__(self):
+        self.toren.CONFIG_PATH = self.path
+        return self
 
-    def send(self, msg):
-        data = json.dumps(msg).encode("utf-8")
-        self.proc.stdin.write(b"Content-Length: %d\r\n\r\n" % len(data) + data)
-        self.proc.stdin.flush()
-
-    def request(self, method, params=None, timeout=10):
-        mid = os.getpid() * 1000 + int(time.time() * 1000) % 1000
-        self.send({"jsonrpc": "2.0", "id": mid, "method": method, "params": params or {}})
-        deadline = time.time() + timeout
-        while time.time() < deadline:
-            with self._lock:
-                if mid in self._responses:
-                    return self._responses.pop(mid)
-            time.sleep(0.01)
-        raise AssertionError(f"no response for {method}")
+    def __exit__(self, *exc):
+        self.toren.CONFIG_PATH = self.old_path
+        self.tmp.cleanup()
 
 
 class MCPClientTest(unittest.TestCase):
     def setUp(self):
         self.toren = load_toren()
+        self.config = _IsolatedConfig(self.toren)
+        self.config.__enter__()
         self.toren.mcp_client.close_all()
-        self.proc = _MCPServerProcess(sys.executable, [TEST_SERVER])
 
     def tearDown(self):
-        try:
-            self.proc.proc.terminate()
-        except Exception:
-            pass
         self.toren.mcp_client.close_all()
+        self.config.__exit__(None, None, None)
 
     def test_add_and_list_tools(self):
         srv = self.toren.mcp_client.add_server("test", sys.executable, (TEST_SERVER,))
@@ -124,15 +87,37 @@ class MCPClientTest(unittest.TestCase):
         self.assertEqual(self.toren.mcp_client.handler_for("mcp_test__greet"), ("test", "greet"))
         self.assertIsNone(self.toren.mcp_client.handler_for("mcp_test__missing"))
 
+    def test_invalid_server_names_rejected(self):
+        for name in ("", "   ", "bad name", "x" * 65, "../evil"):
+            with self.assertRaises(self.toren.toren_mcp.MCPError):
+                self.toren.mcp_client.add_server(name, sys.executable, (TEST_SERVER,))
+
+    def test_oversized_mcp_message_rejected_without_hanging(self):
+        server = self.toren.toren_mcp.MCPServer("huge", sys.executable, ("-c", (
+            "import sys;"
+            "sys.stdout.write('Content-Length: 999999999\\r\\n\\r\\n');"
+            "sys.stdout.flush();"
+            "import time; time.sleep(30)"
+        )))
+        server.start()
+        try:
+            self.assertFalse(server.initialized)
+            self.assertIn("oversized", (server.error or "").lower())
+        finally:
+            server.close()
+
 
 class ManagementToolTest(unittest.TestCase):
     def setUp(self):
         self.toren = load_toren()
+        self.config = _IsolatedConfig(self.toren)
+        self.config.__enter__()
         self.toren.mcp_client.close_all()
         self.seen = []
 
     def tearDown(self):
         self.toren.mcp_client.close_all()
+        self.config.__exit__(None, None, None)
 
     def _run(self, name, args):
         allow_calls = []

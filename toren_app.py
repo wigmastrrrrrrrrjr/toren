@@ -481,6 +481,8 @@ class ToolEntry:
     output: str = ""
     expanded: bool = False
     call_id: str | None = None
+    started: float = field(default_factory=time.monotonic)
+    elapsed: float = 0.0
 
 
 @dataclass
@@ -1037,8 +1039,18 @@ class TuiApp(Application):
                         (icon + " ", icon_style),
                         (title, Style(fg=220, bold=True)),
                     ]
+                    duration = (
+                        max(0.0, time.monotonic() - entry.started)
+                        if entry.status == "running"
+                        else entry.elapsed
+                    )
+                    suffix: list[tuple[str, Style]] = []
+                    if duration > 0 and (entry.status != "running" or duration >= 0.1):
+                        suffix = [("  \u00b7 ", FAINT), (format_duration(duration), MUTED)]
+                    suffix_w = sum(text_width(text) for text, _ in suffix)
+                    spans.extend(suffix)
                     detail = one_line(entry.detail)
-                    avail = w - 6 - text_width(title)
+                    avail = w - 6 - text_width(title) - suffix_w
                     if detail and avail > 4:
                         spans.append(("  ", TEXT))
                         spans.append((truncate_cells(detail, avail), MUTED))
@@ -1868,11 +1880,26 @@ class TuiApp(Application):
         req = ov["req"]
         w = min(cols, max(24, min(76, cols - 4)))
         inner_w = max(8, w - 8)
-        all_lines = wrap_text(req.detail or "(no details)", inner_w)
-        max_d = max(1, min(len(all_lines), rows - 12))
-        shown = list(all_lines[:max_d])
-        if len(all_lines) > max_d and shown:
-            shown[-1] = truncate_cells(shown[-1] + " \u2026", inner_w)
+        styled_lines: list[list[tuple[str, Style]]] = []
+        for raw_line in (req.detail or "(no details)").splitlines() or [""]:
+            style = DETAIL
+            if raw_line.startswith(("+++", "---", "diff ", "index ")):
+                style = ACCENT
+            elif raw_line.startswith("@@"):
+                style = WARN
+            elif raw_line.startswith("+"):
+                style = SUCCESS
+            elif raw_line.startswith("-"):
+                style = ERROR
+            elif raw_line.startswith("...") or raw_line.startswith("(no content"):
+                style = FAINT
+            for chunk in hard_wrap_cells(raw_line, max(1, inner_w - 2)):
+                styled_lines.append([("  ", FAINT), (chunk, style)])
+        max_d = max(1, min(len(styled_lines), rows - 12))
+        shown = list(styled_lines[:max_d])
+        if len(styled_lines) > max_d and shown:
+            hidden = len(styled_lines) - max_d
+            shown[-1] = [("  ", FAINT), (f"\u2026 {hidden} more line(s)", FAINT)]
         d = len(shown)
         h = d + 8
         if h > rows:
@@ -1890,9 +1917,9 @@ class TuiApp(Application):
             ],
             w - 4,
         )
-        for i, line in enumerate(shown):
+        for i, line_spans in enumerate(shown):
             screen.put_spans(
-                x + 3, y + 2 + i, [("  " + line, DETAIL)], max(1, w - 6)
+                x + 3, y + 2 + i, line_spans, max(1, w - 6)
             )
         options = [
             ("Allow once", "once"),
@@ -3634,6 +3661,7 @@ class TuiApp(Application):
             if entry is not None and entry.status == "running":
                 entry.status = "ok" if ok else "fail"
                 entry.result = detail
+                entry.elapsed = max(0.0, time.monotonic() - entry.started)
             self.version += 1
             self.status = self._thinking_status()
             return
@@ -3754,6 +3782,7 @@ class TuiApp(Application):
             if isinstance(entry, ToolEntry) and entry.status == "running":
                 entry.status = "fail"
                 entry.result = entry.result or "interrupted"
+                entry.elapsed = max(0.0, time.monotonic() - entry.started)
                 changed = True
         if changed:
             self.version += 1

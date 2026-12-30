@@ -169,9 +169,12 @@ POST /auth/logout  (Authorization: Bearer &lt;session token&gt;)</code></pre>
 function allowedOrigin(request, env) {
   const configured = String(env.ALLOWED_ORIGIN || "").trim();
   if (!configured) return null;
-  if (configured === "*") return "*";
   const origin = String(request && request.headers ? request.headers.get("origin") || "" : "").trim();
-  const allowed = configured.split(",").map((item) => item.trim()).filter(Boolean);
+  if (!origin || origin === "null") return null;
+  const allowed = configured
+    .split(",")
+    .map((item) => item.trim())
+    .filter((item) => item && item !== "*" && item.toLowerCase() !== "null");
   return allowed.includes(origin) ? origin : null;
 }
 
@@ -234,11 +237,10 @@ function unauthorized(message, request, env) {
 }
 
 function clientIp(request) {
-  return (
-    request.headers.get("cf-connecting-ip") ||
-    (request.headers.get("x-forwarded-for") || "").split(",")[0].trim() ||
-    "unknown"
-  );
+  // On Cloudflare Workers cf-connecting-ip is set by the edge. Never trust
+  // client-supplied forwarding headers such as X-Forwarded-For for limits.
+  const ip = String(request.headers.get("cf-connecting-ip") || "").trim();
+  return ip || "unknown";
 }
 
 function utcHour() {
@@ -639,7 +641,7 @@ async function fetchFreeModels(env, upstreamBase) {
     const pricingUrl = new URL("/api/pricing", base + "/").toString();
     const response = await fetch(pricingUrl, {
       headers: { accept: "application/json" },
-      redirect: "follow",
+      redirect: "error",
     });
     if (response.ok) {
       const data = await response.json();
@@ -696,7 +698,7 @@ function estimateReservationTokens(payload, rawBody) {
       }
     }
   }
-  return Math.max(1, Math.min(200000, prompt + completion));
+  return Math.max(1, prompt + completion);
 }
 
 function extractTotalTokens(obj) {
@@ -801,7 +803,7 @@ function filterRequestHeaders(headers) {
   const out = new Headers();
   for (const [key, value] of headers.entries()) {
     const lower = key.toLowerCase();
-    if (["host","content-length","cf-connecting-ip","cf-ipcountry","cf-ray","cf-visitor","x-forwarded-for","x-forwarded-proto","x-real-ip"].includes(lower)) continue;
+    if (["host","content-length","cookie","proxy-authorization","cf-connecting-ip","cf-ipcountry","cf-ray","cf-visitor","x-forwarded-for","x-forwarded-host","x-forwarded-proto","forwarded","x-real-ip"].includes(lower)) continue;
     out.set(key, value);
   }
   return out;
@@ -1469,7 +1471,7 @@ function telemetryAuthorized(request, env) {
     bearerToken(request) ||
     ""
   ).trim();
-  if (!provided || provided !== expected) {
+  if (!provided || !timingSafeEqualText(provided, expected)) {
     return { ok: false, status: 401, message: "Invalid telemetry key." };
   }
   return { ok: true };
@@ -1898,11 +1900,18 @@ export default {
         method: request.method,
         headers,
         body: upstreamBody,
-        redirect: "follow",
+        redirect: "manual",
       });
     } catch (error) {
       await settle(0);
       return json({ error: { message: "Upstream request failed: " + (error && error.message ? error.message : String(error)), type: "upstream_error" } }, 502, limitHeaders(usage), request, env);
+    }
+    if (upstreamResponse.status >= 300 && upstreamResponse.status < 400) {
+      try {
+        if (upstreamResponse.body) await upstreamResponse.body.cancel();
+      } catch (_) {}
+      await settle(0);
+      return json({ error: { message: "Upstream redirects are not allowed.", type: "upstream_error" } }, 502, limitHeaders(usage), request, env);
     }
 
     const responseHeaders = new Headers(upstreamResponse.headers);

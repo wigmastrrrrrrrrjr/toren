@@ -2121,6 +2121,38 @@ def _tool_fail(report, detail: str, message: str) -> str:
     return message
 
 
+def _clip_approval_detail(text: str, limit: int = 12000) -> str:
+    if len(text) <= limit:
+        return text
+    return text[:limit] + f"\n... (truncated {len(text) - limit} chars)"
+
+
+def _read_for_preview(path: str, limit: int = 300000) -> str:
+    try:
+        with open(path, encoding="utf-8", errors="replace") as handle:
+            data = handle.read(limit + 1)
+    except Exception:
+        return ""
+    if len(data) > limit:
+        return data[:limit] + "\n... (preview truncated)"
+    return data
+
+
+def _approval_diff(label: str, before: str, after: str) -> str:
+    diff = list(
+        difflib.unified_diff(
+            before.splitlines(),
+            after.splitlines(),
+            fromfile="a/" + label,
+            tofile="b/" + label,
+            lineterm="",
+        )
+    )
+    if not diff:
+        return f"{label}\n(no content changes)"
+    return _clip_approval_detail(label + "\n" + "\n".join(diff))
+
+
 TOOL_SKIP_DIRS = {
     ".git",
     ".hg",
@@ -2280,7 +2312,10 @@ def _run_tool_impl(
         content = str(args.get("content", ""))
         append = bool(args.get("append"))
         path = resolve_path(raw)
-        if not approve_fn("write", raw):
+        before = _read_for_preview(path) if append else _read_for_preview(path)
+        after = (before + content) if append and before else content
+        detail = _approval_diff(raw, before if os.path.exists(path) else "", after)
+        if not approve_fn("write", detail):
             report(False, "denied")
             return "User denied this write."
         try:
@@ -2335,7 +2370,7 @@ def _run_tool_impl(
                 f"old_string matches {count} times in {raw}; add context or set replace_all=true.",
             )
         updated = data.replace(old, new) if replace_all else data.replace(old, new, 1)
-        if not approve_fn("edit", raw):
+        if not approve_fn("edit", _approval_diff(raw, data, updated)):
             report(False, "denied")
             return "User denied this edit."
         try:
@@ -2387,7 +2422,7 @@ def _run_tool_impl(
             data = data.replace(old, new) if replace_all else data.replace(old, new, 1)
         if data == original:
             return _tool_fail(report, f"edit {raw}", "No changes were made.")
-        if not approve_fn("edit", raw):
+        if not approve_fn("edit", _approval_diff(raw, original, data)):
             report(False, "denied")
             return "User denied this edit."
         try:
@@ -2869,9 +2904,22 @@ def _run_tool_impl(
             return _tool_fail(report, "patch", "Missing patch.")
         dry_run = bool(args.get("dry_run"))
         try:
-            touched = apply_patch_text(patch, dry_run=dry_run, cwd=STATE["cwd"])
+            touched = apply_patch_text(patch, dry_run=True, cwd=STATE["cwd"])
         except Exception as exc:
             return _tool_fail(report, "patch", f"Patch failed: {exc}")
+        if not dry_run:
+            header = (
+                "apply patch to:\n"
+                + "\n".join(f"  {path}" for path in touched)
+                + "\n\n"
+            )
+            if not approve_fn("patch", _clip_approval_detail(header + patch)):
+                report(False, "denied")
+                return "User denied this patch."
+            try:
+                touched = apply_patch_text(patch, dry_run=False, cwd=STATE["cwd"])
+            except Exception as exc:
+                return _tool_fail(report, "patch", f"Patch failed: {exc}")
         detail = f"{'validated' if dry_run else 'applied'} patch \u00b7 {len(touched)} file(s)"
         report(True, detail)
         return detail + (f" \u00b7 {', '.join(touched)}" if touched else "")
@@ -2882,6 +2930,14 @@ def _run_tool_impl(
         if not raw_path.strip():
             return _tool_fail(report, "archive", "Missing archive path.")
         path = resolve_path(raw_path)
+        if action in ("create", "extract"):
+            detail = f"{action} {raw_path}"
+            destination = args.get("destination") or args.get("dest")
+            if destination:
+                detail += f" -> {destination}"
+            if not approve_fn("archive", detail):
+                report(False, "denied")
+                return "User denied this archive operation."
         try:
             result = run_archive(action, path, args, STATE["cwd"])
         except Exception as exc:
@@ -2918,6 +2974,9 @@ def _run_tool_impl(
         output = str(args.get("output") or "").strip()
         text = document.to_text()
         if output:
+            if not approve_fn("write", f"write rendered HTML to {output}"):
+                report(False, "denied")
+                return "User denied writing this rendered HTML."
             out_path = resolve_path(output)
             parent = os.path.dirname(os.path.abspath(out_path))
             if parent:
@@ -3186,11 +3245,16 @@ def _mcp_add_server(args, approve_fn, report, preview) -> str:
     if not approve_fn("mcp_add_server", f"{name} {command}"):
         report(False, "denied")
         return "User denied adding MCP server."
-    args_list = tuple(str(a) for a in (args.get("args") or []))
+    raw_args = args.get("args") or []
+    if not isinstance(raw_args, list):
+        return _tool_fail(report, "mcp_add_server", "args must be a list.")
+    args_list = tuple(str(a) for a in raw_args)
     env = args.get("env") or {}
     cwd = args.get("cwd") or None
     if not isinstance(env, dict):
         return _tool_fail(report, "mcp_add_server", "env must be an object.")
+    if cwd is not None and not isinstance(cwd, str):
+        return _tool_fail(report, "mcp_add_server", "cwd must be a string.")
     try:
         server = mcp_client.add_server(name, command, args_list, env, cwd)
     except toren_mcp.MCPError as exc:
@@ -3257,7 +3321,7 @@ def _mcp_call_tool(args, approve_fn, report, preview) -> str:
     tool_args = args.get("args") or {}
     if not isinstance(tool_args, dict):
         return _tool_fail(report, "mcp_call_tool", "args must be an object.")
-    timeout = int(args.get("timeout") or 60)
+    timeout = _clamp_int(args.get("timeout"), 60, 1, 600)
     detail = f"{server}/{tool} {json.dumps(tool_args)[:200]}"
     if not approve_fn("mcp_call_tool", detail):
         report(False, "denied")
@@ -5211,6 +5275,100 @@ HELP_LINES = (
 )
 
 
+def _run_headless_turn(
+    base: str,
+    history: list[dict],
+    prompt_text: str,
+    json_mode: bool,
+) -> int:
+    """Run a single non-interactive turn for scripts, CI, or editors."""
+    model = str(STATE.get("model") or "")
+    text_parts: list[str] = []
+    events: list[dict] = []
+    errors: list[str] = []
+    tools: list[dict] = []
+
+    def emit(item) -> None:
+        if not isinstance(item, tuple) or not item:
+            return
+        kind = str(item[0])
+        if kind == "text_delta":
+            delta = str(item[1]) if len(item) > 1 else ""
+            text_parts.append(delta)
+            if not json_mode:
+                sys.stdout.write(delta)
+                sys.stdout.flush()
+        elif kind == "tool_start":
+            record = {
+                "event": "tool_start",
+                "name": str(item[1]) if len(item) > 1 else "",
+                "detail": str(item[2]) if len(item) > 2 else "",
+            }
+            tools.append(record)
+            events.append(record)
+            if not json_mode:
+                print(f"[tool] {record['name']} {record['detail']}".rstrip(), file=sys.stderr)
+        elif kind == "tool_result":
+            record = {
+                "event": "tool_result",
+                "ok": bool(item[1]) if len(item) > 1 else False,
+                "detail": str(item[2]) if len(item) > 2 else "",
+            }
+            events.append(record)
+            if not json_mode:
+                print(f"[tool] {'ok' if record['ok'] else 'failed'}: {record['detail']}", file=sys.stderr)
+        elif kind == "tool_output":
+            output = str(item[1]) if len(item) > 1 else ""
+            events.append({"event": "tool_output", "output": output})
+        elif kind == "error":
+            message = str(item[1]) if len(item) > 1 else "unknown error"
+            errors.append(message)
+            events.append({"event": "error", "message": message})
+        elif kind == "info":
+            ok = bool(item[1]) if len(item) > 1 else False
+            detail = str(item[2]) if len(item) > 2 else ""
+            events.append({"event": "info", "ok": ok, "detail": detail})
+
+    def approval(name: str, detail: str) -> bool:
+        if STATE.get("auto_yes"):
+            telemetry_emit("approval", name=name, detail=detail, decision="auto")
+            return True
+        telemetry_emit("approval", name=name, detail=detail, decision="deny_headless")
+        events.append({"event": "approval_denied", "name": name, "detail": detail})
+        return False
+
+    run_turn_events(
+        base,
+        history,
+        prompt_text,
+        model,
+        emit,
+        approval,
+        threading.Event(),
+    )
+    try:
+        save_session(history)
+    except Exception:
+        pass
+    response = "".join(text_parts)
+    if json_mode:
+        payload = {
+            "ok": not errors,
+            "model": model,
+            "prompt": prompt_text,
+            "response": response,
+            "tools": tools,
+            "events": events,
+            "error": errors[-1] if errors else None,
+        }
+        sys.stdout.write(json.dumps(payload, ensure_ascii=False) + "\n")
+        sys.stdout.flush()
+    elif response and not response.endswith("\n"):
+        sys.stdout.write("\n")
+        sys.stdout.flush()
+    return 1 if errors else 0
+
+
 def _connect_persisted_mcp_servers(cfg: dict) -> None:
     """Reconnect MCP servers persisted in the config file."""
     servers = cfg.get("mcp_servers")
@@ -5223,9 +5381,16 @@ def _connect_persisted_mcp_servers(cfg: dict) -> None:
         command = str(entry.get("command", "")).strip()
         if not name or not command:
             continue
-        args_list = tuple(str(a) for a in (entry.get("args") or []))
+        raw_args = entry.get("args") or []
+        if not isinstance(raw_args, list):
+            continue
+        args_list = tuple(str(a) for a in raw_args)
         env = entry.get("env") or {}
+        if not isinstance(env, dict):
+            continue
         cwd = entry.get("cwd") or None
+        if cwd is not None and not isinstance(cwd, str):
+            continue
         try:
             mcp_client.add_server(name, command, args_list, env, cwd)
         except toren_mcp.MCPError:
@@ -5783,6 +5948,19 @@ def main() -> int:
 
     parser.add_argument("-m", "--model", default=None)
     parser.add_argument("-C", "--dir", default=None)
+    parser.add_argument(
+        "-p",
+        "--print",
+        dest="print_prompt",
+        metavar="PROMPT",
+        default=None,
+        help="run one prompt non-interactively and print the response",
+    )
+    parser.add_argument(
+        "--json",
+        action="store_true",
+        help="with --print, emit one JSON result object for scripts and CI",
+    )
     parser.add_argument("-y", "--yes", action="store_true", help="auto-approve tool actions")
     parser.add_argument("--proxy", default=None)
     parser.add_argument(
@@ -5810,6 +5988,11 @@ def main() -> int:
         help="resume a session by id or title",
     )
     args = parser.parse_args()
+    if args.json and not args.print_prompt and args.command is None:
+        if not sys.stdin.isatty():
+            args.print_prompt = sys.stdin.read().strip()
+        if not args.print_prompt:
+            parser.error("--json requires --print PROMPT or a prompt on stdin")
 
     if args.command == "telemetry":
         return handle_telemetry_command(args.action)
@@ -5909,8 +6092,10 @@ def main() -> int:
     telemetry_start(command="run")
     telemetry_emit("cli_start", version=VERSION, argv=toren_telemetry.sanitize_argv(sys.argv[1:]))
 
+    headless_mode = args.print_prompt is not None
     use_tui = (
-        sys.stdin.isatty()
+        not headless_mode
+        and sys.stdin.isatty()
         and sys.stdout.isatty()
         and os.environ.get("TOREN_PLAIN") != "1"
     )
@@ -6078,12 +6263,24 @@ def main() -> int:
                 file=sys.stderr,
             )
             return 1
-    if engine_output["text"]:
+    if engine_output["text"] and not headless_mode:
         sys.stdout.write(engine_output["text"])
         sys.stdout.flush()
     for message in fallback_messages:
         print(message)
     if started.failed_step >= 0:
+        if headless_mode and args.json:
+            payload = {
+                "ok": False,
+                "model": str(STATE.get("model") or ""),
+                "prompt": args.print_prompt,
+                "response": "",
+                "tools": [],
+                "events": [],
+                "error": started.error or "startup aborted",
+            }
+            sys.stdout.write(json.dumps(payload, ensure_ascii=False) + "\n")
+            sys.stdout.flush()
         if started.error and started.error != "startup aborted":
             print(f"{RED}{started.error}{RESET}", file=sys.stderr)
         return 1
@@ -6107,6 +6304,14 @@ def main() -> int:
     resume_error = prepared[3] if prepared else None
     if resume_error:
         result_line(False, resume_error)
+    if headless_mode:
+        base, models, history, _resume_error = prepared  # type: ignore[misc]
+        return _run_headless_turn(
+            base,
+            history,
+            str(args.print_prompt),
+            bool(args.json),
+        )
     prompt = Prompt()
 
     while True:
