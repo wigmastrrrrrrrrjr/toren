@@ -48,6 +48,13 @@ PLUGIN_LOADED: list[str] = []
 PLUGIN_LOADED_FILES: dict[str, str] = {}
 PLUGIN_PENDING: list[dict] = []
 
+_PLUGIN_TOOLS_GEN = 0
+
+
+def plugin_tools_gen() -> int:
+    """Generation counter that changes whenever the plugin tool set changes."""
+    return _PLUGIN_TOOLS_GEN
+
 
 class PluginAPI:
     def __init__(self, plugin_name: str) -> None:
@@ -283,7 +290,7 @@ def load_plugins(cwd: str | None = None, approve: Callable[[dict], bool] | None 
     """
     global PLUGIN_TOOL_SCHEMAS, PLUGIN_TOOL_HANDLERS, PLUGIN_COMMANDS
     global PLUGIN_COMMAND_HANDLERS, PLUGIN_THEMES, PLUGIN_ERRORS, PLUGIN_LOADED
-    global PLUGIN_LOADED_FILES, PLUGIN_PENDING
+    global PLUGIN_LOADED_FILES, PLUGIN_PENDING, _PLUGIN_TOOLS_GEN
     PLUGIN_TOOL_SCHEMAS = []
     PLUGIN_TOOL_HANDLERS = {}
     PLUGIN_COMMANDS = []
@@ -294,6 +301,7 @@ def load_plugins(cwd: str | None = None, approve: Callable[[dict], bool] | None 
     PLUGIN_LOADED = []
     PLUGIN_LOADED_FILES = {}
     PLUGIN_PENDING = []
+    _PLUGIN_TOOLS_GEN += 1
     for path in discover_plugins(cwd):
         name = os.path.splitext(os.path.basename(path))[0]
         if _is_project_plugin(path, cwd):

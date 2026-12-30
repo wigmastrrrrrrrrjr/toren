@@ -264,6 +264,14 @@ class MCPServer:
 
 # ----------------------------------------------------------------- client
 
+_MCP_TOOLS_GEN = 0
+
+
+def mcp_tools_gen() -> int:
+    """Generation counter that changes whenever the MCP tool set changes."""
+    return _MCP_TOOLS_GEN
+
+
 class MCPClient:
     """Registry of MCP servers. Exposes their tools as Toren tool schemas."""
 
@@ -290,6 +298,8 @@ class MCPClient:
         server.start()
         self.servers[name] = server
         self._rebuild_name_map()
+        global _MCP_TOOLS_GEN
+        _MCP_TOOLS_GEN += 1
         return server
 
     def remove_server(self, name: str) -> bool:
@@ -297,6 +307,8 @@ class MCPClient:
         if server is not None:
             server.close()
             self._rebuild_name_map()
+            global _MCP_TOOLS_GEN
+            _MCP_TOOLS_GEN += 1
             return True
         return False
 
@@ -380,6 +392,8 @@ class MCPClient:
             server.close()
         self.servers.clear()
         self._name_map.clear()
+        global _MCP_TOOLS_GEN
+        _MCP_TOOLS_GEN += 1
 
 
 # Single shared client used by toren.

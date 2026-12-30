@@ -859,6 +859,15 @@ STATE: dict = {
 # Shared MCP client. Persisted servers are connected in prepare().
 mcp_client = toren_mcp.mcp_client
 
+# Cache for all_tools() so repeated payload builds within a turn don't rebuild
+# plugin and MCP schemas on every call. Invalidated when the tool set changes.
+_ALL_TOOLS_CACHE: list[dict] | None = None
+_ALL_TOOLS_CACHE_GEN: int | None = None
+
+
+def _all_tools_gen() -> int:
+    return toren_plugins.plugin_tools_gen() + toren_mcp.mcp_tools_gen()
+
 
 def load_config() -> dict:
     try:
@@ -3461,10 +3470,23 @@ def is_user_message(item: dict) -> bool:
 
 
 def all_tools() -> list[dict]:
-    """Built-in tools plus tools registered by plugins and MCP servers."""
-    return list(TOOLS) + list(toren_plugins.all_tool_schemas()) + list(
+    """Built-in tools plus tools registered by plugins and MCP servers.
+
+    Results are cached per tool-set generation so repeated calls (for example
+    multiple ``build_payload`` calls in one turn) don't rebuild the plugin and
+    MCP schemas each time. The cache is invalidated whenever a plugin is
+    loaded/reloaded or an MCP server is added/removed.
+    """
+    global _ALL_TOOLS_CACHE, _ALL_TOOLS_CACHE_GEN
+    gen = _all_tools_gen()
+    if _ALL_TOOLS_CACHE is not None and _ALL_TOOLS_CACHE_GEN == gen:
+        return _ALL_TOOLS_CACHE
+    tools = list(TOOLS) + list(toren_plugins.all_tool_schemas()) + list(
         mcp_client.tool_schemas()
     )
+    _ALL_TOOLS_CACHE = tools
+    _ALL_TOOLS_CACHE_GEN = gen
+    return tools
 
 
 def build_payload(history: list[dict], model: str) -> dict:
@@ -3478,6 +3500,7 @@ def build_payload(history: list[dict], model: str) -> dict:
         "tools": tools,
         "tool_choice": "auto",
         "stream": True,
+        "max_output_tokens": 200000,
     }
 
 
